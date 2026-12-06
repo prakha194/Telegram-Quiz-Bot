@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 # --- ENVIRONMENT VARIABLES ---
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 FREEMODEL_API_KEY = os.getenv("FREEMODEL_API_KEY")
-RELAYPG_BASE_URL = os.getenv("RELAYPG_BASE_URL") # https://relaypostgresql...
+RELAYPG_BASE_URL = os.getenv("RELAYPG_BASE_URL") # https://relaypostgresql-134028071500.europe-west1.run.app/api/v1/external
 RELAYPG_TOKEN = os.getenv("RELAYPG_TOKEN")
 
 FREEMODEL_URL = "https://freemodel.in/v1/chat/completions"
@@ -53,10 +53,12 @@ async def pg_fetch_all(collection):
         return []
 
 async def pg_create(collection, data):
+    """Auto-creates the table if it doesn't exist, and inserts the record."""
     url = f"{RELAYPG_BASE_URL}/collections/{collection}/records"
     headers = {"Authorization": f"Bearer {RELAYPG_TOKEN}", "Content-Type": "application/json"}
     async with aiohttp.ClientSession() as session:
-        async with session.post(url, headers=headers, json={"data": data}) as resp:
+        # Sending flat JSON so RelayPG can detect columns
+        async with session.post(url, headers=headers, json=data) as resp:
             res_data = await resp.json()
             return res_data.get("id") or res_data.get("record", {}).get("id")
 
@@ -64,34 +66,28 @@ async def pg_update(collection, record_id, data):
     url = f"{RELAYPG_BASE_URL}/collections/{collection}/records/{record_id}"
     headers = {"Authorization": f"Bearer {RELAYPG_TOKEN}", "Content-Type": "application/json"}
     async with aiohttp.ClientSession() as session:
-        await session.patch(url, headers=headers, json={"data": data})
+        await session.patch(url, headers=headers, json=data)
 
 # -------------------- Database Logic --------------------
-async def init_db():
-    logger.info("Checking RelayPG connection...")
-    try:
-        await pg_fetch_all("groups")
-        logger.info("RelayPG connection successful. Ensure you created groups, quiz_history, user_scores, quiz_answers.")
-    except Exception as e:
-        logger.error(f"RelayPG connection failed: {e}")
-
 async def add_group(chat_id, chat_title):
     groups = await pg_fetch_all("groups")
-    existing = next((g for g in groups if str(g.get("data", {}).get("chat_id")) == str(chat_id)), None)
+    existing = next((g for g in groups if str(g.get("chat_id")) == str(chat_id) or str(g.get("data", {}).get("chat_id")) == str(chat_id)), None)
     if existing:
-        await pg_update("groups", existing["id"], {"chat_id": chat_id, "chat_title": chat_title, "is_active": True})
+        rec_id = existing.get("id")
+        await pg_update("groups", rec_id, {"chat_id": chat_id, "chat_title": chat_title, "is_active": True})
     else:
+        # This first call will auto-create the "groups" table in RelayPG!
         await pg_create("groups", {"chat_id": chat_id, "chat_title": chat_title, "is_active": True})
 
 async def remove_group(chat_id):
     groups = await pg_fetch_all("groups")
-    existing = next((g for g in groups if str(g.get("data", {}).get("chat_id")) == str(chat_id)), None)
+    existing = next((g for g in groups if str(g.get("chat_id")) == str(chat_id) or str(g.get("data", {}).get("chat_id")) == str(chat_id)), None)
     if existing:
-        await pg_update("groups", existing["id"], {"is_active": False})
+        await pg_update("groups", existing.get("id"), {"is_active": False})
 
 async def get_active_groups():
     groups = await pg_fetch_all("groups")
-    return [g.get("data") for g in groups if g.get("data", {}).get("is_active") is True]
+    return [g if 'chat_id' in g else g.get("data") for g in groups if (g.get("is_active") or g.get("data", {}).get("is_active")) is True]
 
 async def save_quiz(chat_id, question, correct, options):
     data = {"chat_id": chat_id, "question": question, "correct_answer": correct, "options": options}
@@ -100,9 +96,9 @@ async def save_quiz(chat_id, question, correct, options):
 async def already_answered(chat_id, quiz_id, user_id):
     answers = await pg_fetch_all("quiz_answers")
     return any(
-        str(a.get("data", {}).get("chat_id")) == str(chat_id) and 
-        str(a.get("data", {}).get("quiz_id")) == str(quiz_id) and 
-        str(a.get("data", {}).get("user_id")) == str(user_id) 
+        str(a.get("chat_id", a.get("data", {}).get("chat_id"))) == str(chat_id) and 
+        str(a.get("quiz_id", a.get("data", {}).get("quiz_id"))) == str(quiz_id) and 
+        str(a.get("user_id", a.get("data", {}).get("user_id"))) == str(user_id) 
         for a in answers
     )
 
@@ -111,16 +107,16 @@ async def mark_answered(chat_id, quiz_id, user_id):
 
 async def update_score(user_id, chat_id, username, first_name, is_correct):
     scores = await pg_fetch_all("user_scores")
-    existing = next((s for s in scores if str(s.get("data", {}).get("user_id")) == str(user_id) and str(s.get("data", {}).get("chat_id")) == str(chat_id)), None)
+    existing = next((s for s in scores if str(s.get("user_id", s.get("data", {}).get("user_id"))) == str(user_id) and str(s.get("chat_id", s.get("data", {}).get("chat_id"))) == str(chat_id)), None)
     
     if existing:
-        d = existing.get("data", {})
+        d = existing if 'user_id' in existing else existing.get("data", {})
         d["correct_answers"] = d.get("correct_answers", 0) + (1 if is_correct else 0)
         d["wrong_answers"] = d.get("wrong_answers", 0) + (0 if is_correct else 1)
         d["total_attempts"] = d.get("total_attempts", 0) + 1
         d["username"] = username
         d["first_name"] = first_name
-        await pg_update("user_scores", existing["id"], d)
+        await pg_update("user_scores", existing.get("id"), d)
     else:
         await pg_create("user_scores", {
             "user_id": user_id, "chat_id": chat_id, "username": username, "first_name": first_name,
@@ -129,7 +125,7 @@ async def update_score(user_id, chat_id, username, first_name, is_correct):
 
 async def get_global_stats(user_id):
     scores = await pg_fetch_all("user_scores")
-    user_scores = [s.get("data", {}) for s in scores if str(s.get("data", {}).get("user_id")) == str(user_id)]
+    user_scores = [s if 'user_id' in s else s.get("data", {}) for s in scores if str(s.get("user_id", s.get("data", {}).get("user_id"))) == str(user_id)]
     return {
         "correct": sum(s.get("correct_answers", 0) for s in user_scores),
         "wrong": sum(s.get("wrong_answers", 0) for s in user_scores),
@@ -140,7 +136,7 @@ async def get_global_rank(user_id):
     scores = await pg_fetch_all("user_scores")
     user_totals = {}
     for s in scores:
-        d = s.get("data", {})
+        d = s if 'user_id' in s else s.get("data", {})
         uid = str(d.get("user_id"))
         if uid:
             user_totals[uid] = user_totals.get(uid, 0) + d.get("correct_answers", 0)
@@ -154,7 +150,7 @@ async def get_global_rank(user_id):
 
 async def get_top_members(chat_id, limit=5):
     scores = await pg_fetch_all("user_scores")
-    chat_scores = [s.get("data", {}) for s in scores if str(s.get("data", {}).get("chat_id")) == str(chat_id) and s.get("data", {}).get("total_attempts", 0) > 0]
+    chat_scores = [s if 'chat_id' in s else s.get("data", {}) for s in scores if str(s.get("chat_id", s.get("data", {}).get("chat_id"))) == str(chat_id) and s.get("total_attempts", s.get("data", {}).get("total_attempts", 0)) > 0]
     
     def sort_key(x):
         acc = (x.get("correct_answers", 0) * 100.0 / max(x.get("total_attempts", 1), 1))
@@ -177,7 +173,7 @@ async def get_group_global_rank(chat_id):
     scores = await pg_fetch_all("user_scores")
     group_totals = {}
     for s in scores:
-        d = s.get("data", {})
+        d = s if 'chat_id' in s else s.get("data", {})
         cid = str(d.get("chat_id"))
         if cid:
             group_totals[cid] = group_totals.get(cid, 0) + d.get("correct_answers", 0)
@@ -247,14 +243,13 @@ async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # -------------------- Groups Commands --------------------
 async def groups_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     groups = await pg_fetch_all("groups")
-    groups.sort(key=lambda x: x.get("data", {}).get("is_active", False), reverse=True)
     if not groups:
         await update.message.reply_text("No groups in database yet.")
         return
     lines = ["📋 <b>Groups in database</b>\n"]
     keyboard = []
     for g in groups:
-        d = g.get('data', {})
+        d = g if 'chat_id' in g else g.get('data', {})
         status = "✅" if d.get('is_active') else "❌"
         title = d.get('chat_title') or "Untitled"
         lines.append(f"{status} <code>{d.get('chat_id')}</code> — {title}")
@@ -279,15 +274,15 @@ async def _show_group_info(message, bot, query, edit=False):
     row = None
     try:
         cid = int(query)
-        row = next((g for g in groups if str(g.get("data", {}).get("chat_id")) == str(cid)), None)
+        row = next((g for g in groups if str(g.get("chat_id", g.get("data", {}).get("chat_id"))) == str(cid)), None)
     except ValueError:
-        row = next((g for g in groups if query.lower() in str(g.get("data", {}).get("chat_title", "")).lower()), None)
+        row = next((g for g in groups if query.lower() in str(g.get("chat_title", g.get("data", {}).get("chat_title", ""))).lower()), None)
 
     if not row:
         text = f"❌ No group found matching: <code>{query}</code>"
         return await (message.edit_text(text, parse_mode="HTML") if edit else message.reply_text(text, parse_mode="HTML"))
 
-    d = row.get('data', {})
+    d = row if 'chat_id' in row else row.get('data', {})
     cid = d.get('chat_id')
     lines = [f"📌 <b>{d.get('chat_title') or 'Untitled'}</b>", f"ID: <code>{cid}</code>", f"Active: {'✅' if d.get('is_active') else '❌'}"]
 
@@ -401,9 +396,9 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     scores = await pg_fetch_all("user_scores")
     quizzes = await pg_fetch_all("quiz_history")
     
-    participants = len(set(str(s.get("data", {}).get("user_id")) for s in scores if str(s.get("data", {}).get("chat_id")) == str(cid)))
-    q_count = len([q for q in quizzes if str(q.get("data", {}).get("chat_id")) == str(cid)])
-    answers = sum(s.get("data", {}).get("total_attempts", 0) for s in scores if str(s.get("data", {}).get("chat_id")) == str(cid))
+    participants = len(set(str(s.get("user_id", s.get("data", {}).get("user_id"))) for s in scores if str(s.get("chat_id", s.get("data", {}).get("chat_id"))) == str(cid)))
+    q_count = len([q for q in quizzes if str(q.get("chat_id", q.get("data", {}).get("chat_id"))) == str(cid)])
+    answers = sum(s.get("total_attempts", s.get("data", {}).get("total_attempts", 0)) for s in scores if str(s.get("chat_id", s.get("data", {}).get("chat_id"))) == str(cid))
 
     text = f"{update.effective_chat.title or 'This group'} Stats\nParticipants: {participants}\nQuizzes sent: {q_count}\nTotal answers: {answers}"
     msg = await update.effective_message.reply_text(text)
@@ -477,7 +472,6 @@ def index(): return "Bot running"
 async def main():
     global application, main_loop
     main_loop = asyncio.get_running_loop()
-    await init_db()
     application = Application.builder().token(BOT_TOKEN).build()
     
     application.add_handler(CommandHandler("start", start))

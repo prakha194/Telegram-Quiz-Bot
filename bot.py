@@ -4,6 +4,7 @@ import asyncio
 import random
 import threading
 import time
+import json
 from datetime import datetime
 from flask import Flask, request, jsonify
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, Poll
@@ -80,8 +81,10 @@ async def log_user(user_id, username, first_name):
 async def add_group(chat_id, chat_title):
     groups = await pg_fetch_all("groups")
     existing = next((g for g in groups if str(g.get("chat_id", g.get("data", {}).get("chat_id"))) == str(chat_id)), None)
-    if existing: await pg_update("groups", existing.get("id"), {"chat_id": chat_id, "chat_title": chat_title, "is_active": True})
-    else: await pg_create("groups", {"chat_id": chat_id, "chat_title": chat_title, "is_active": True, "last_quiz_at": 0})
+    if existing: 
+        await pg_update("groups", existing.get("id"), {"chat_id": chat_id, "chat_title": chat_title, "is_active": True})
+    else: 
+        await pg_create("groups", {"chat_id": chat_id, "chat_title": chat_title, "is_active": True, "last_quiz_at": 0})
 
 async def remove_group(chat_id):
     groups = await pg_fetch_all("groups")
@@ -93,7 +96,8 @@ async def get_active_groups():
     return [g if 'chat_id' in g else g.get("data") for g in groups if (g.get("is_active") or g.get("data", {}).get("is_active")) is True]
 
 async def save_quiz(chat_id, question, correct, options, poll_id):
-    data = {"chat_id": chat_id, "question": question, "correct_answer": correct, "options": options, "poll_id": poll_id}
+    # We convert options to JSON string so RelayPG doesn't mess up the array
+    data = {"chat_id": chat_id, "question": question, "correct_answer": correct, "options": json.dumps(options), "poll_id": str(poll_id)}
     return await pg_create("quiz_history", data)
 
 async def already_answered(chat_id, quiz_id, user_id):
@@ -208,47 +212,52 @@ async def delete_later(bot, chat_id, msg_id, delay=30):
 
 def format_rank(rank): return {1: "🥇", 2: "🥈", 3: "🥉"}.get(rank, f"#{rank}")
 
-# -------------------- Quiz Sender --------------------
+# -------------------- Quiz Sender (Fixed Spam) --------------------
 async def send_quiz(chat_id, title, bot):
     quiz = await generate_quiz()
     sent = await bot.send_poll(chat_id=chat_id, question=quiz['question'], options=quiz['options'], type=Poll.QUIZ, correct_option_id=quiz['correct_index'], is_anonymous=False, explanation=f"Correct: {quiz['correct_letter']} - {quiz['options'][quiz['correct_index']]}", open_period=1800)
     qid = await save_quiz(chat_id, quiz['question'], quiz['correct_letter'], quiz['options'], sent.poll.id)
-    active_polls[chat_id] = {'msg_id': sent.message_id, 'poll_id': sent.poll.id, 'quiz_id': qid, 'correct': quiz['correct_index']}
+    active_polls[chat_id] = {'msg_id': sent.message_id, 'poll_id': str(sent.poll.id), 'quiz_id': qid, 'correct': quiz['correct_index']}
 
 async def quiz_loop(chat_id, chat_title):
     next_quiz = None
     while True:
-        groups = await pg_fetch_all("groups")
-        group = next((g for g in groups if str(g.get("chat_id", g.get("data", {}).get("chat_id"))) == str(chat_id)), None)
-        last_quiz_at, group_record_id = (0, None) if not group else (group.get("last_quiz_at", group.get("data", {}).get("last_quiz_at", 0)), group.get("id"))
-        
-        elapsed = int(time.time()) - last_quiz_at
-        if elapsed < 1800 and last_quiz_at > 0:
-            wait_time = 1800 - elapsed
-            logger.info(f"Waiting {wait_time}s before next quiz for {chat_id}")
-            await asyncio.sleep(wait_time)
-        
-        # Delete OLD poll
-        if chat_id in active_polls and 'msg_id' in active_polls[chat_id]:
-            try: await application.bot.delete_message(chat_id, active_polls[chat_id]['msg_id'])
-            except: pass
-            del active_polls[chat_id]
-
         try:
+            groups = await pg_fetch_all("groups")
+            group = next((g for g in groups if str(g.get("chat_id", g.get("data", {}).get("chat_id"))) == str(chat_id)), None)
+            last_quiz_at, group_record_id = (0, None) if not group else (group.get("last_quiz_at", group.get("data", {}).get("last_quiz_at", 0)), group.get("id"))
+            
+            elapsed = int(time.time()) - last_quiz_at
+            if elapsed < 1800 and last_quiz_at > 0:
+                wait_time = 1800 - elapsed
+                logger.info(f"Waiting {wait_time}s before next quiz for {chat_id}")
+                await asyncio.sleep(wait_time)
+            
+            # Delete OLD poll before sending the NEW one
+            if chat_id in active_polls and 'msg_id' in active_polls[chat_id]:
+                try: await application.bot.delete_message(chat_id, active_polls[chat_id]['msg_id'])
+                except: pass
+                del active_polls[chat_id]
+
             if next_quiz:
                 sent = await application.bot.send_poll(chat_id=chat_id, question=next_quiz['question'], options=next_quiz['options'], type=Poll.QUIZ, correct_option_id=next_quiz['correct_index'], is_anonymous=False, explanation=f"Correct: {next_quiz['correct_letter']} - {next_quiz['options'][next_quiz['correct_index']]}", open_period=1800)
                 qid = await save_quiz(chat_id, next_quiz['question'], next_quiz['correct_letter'], next_quiz['options'], sent.poll.id)
-                active_polls[chat_id] = {'msg_id': sent.message_id, 'poll_id': sent.poll.id, 'quiz_id': qid, 'correct': next_quiz['correct_index']}
+                active_polls[chat_id] = {'msg_id': sent.message_id, 'poll_id': str(sent.poll.id), 'quiz_id': qid, 'correct': next_quiz['correct_index']}
                 next_quiz = None
             else:
                 await send_quiz(chat_id, chat_title, application.bot)
             
-            if group_record_id: await pg_update("groups", group_record_id, {"last_quiz_at": int(time.time())})
+            # Record timestamp in DB
+            if group_record_id: 
+                await pg_update("groups", group_record_id, {"last_quiz_at": int(time.time())})
+                
         except Exception as e:
-            logger.error(f"Failed to send quiz to {chat_id}: {e}")
-            await asyncio.sleep(60)
-            continue
+            logger.error(f"Error in quiz loop for {chat_id}: {e}")
+            
+        # MANDATORY SLEEP: This prevents spam loops even if an error occurs
+        await asyncio.sleep(1800)
 
+        # Pre-generate next quiz
         try: next_quiz = await generate_quiz()
         except Exception: next_quiz = None
 
@@ -261,27 +270,35 @@ def unschedule_group(chat_id):
         group_tasks[chat_id].cancel()
         del group_tasks[chat_id]
 
-# -------------------- Poll Answer (Fixed to work after restarts) --------------------
+# -------------------- Poll Answer (Fixed Recording) --------------------
 async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     pa = update.poll_answer
     if not pa.option_ids: return
     
-    # Find the quiz in the database using the poll_id so we don't rely on memory
+    # 1. Try memory first
+    for cid, data in list(active_polls.items()):
+        if str(data.get('poll_id')) == str(pa.poll_id):
+            if await already_answered(cid, data['quiz_id'], pa.user.id): return
+            await mark_answered(cid, data['quiz_id'], pa.user.id)
+            is_correct = (len(pa.option_ids) == 1 and pa.option_ids[0] == data['correct'])
+            await update_score(pa.user.id, cid, pa.user.username or pa.user.first_name, pa.user.first_name, is_correct)
+            return
+            
+    # 2. Fallback to Database (in case bot restarted)
     quizzes = await pg_fetch_all("quiz_history")
-    quiz = next((q for q in quizzes if str(q.get("poll_id", q.get("data", {}).get("poll_id"))) == str(pa.poll_id)), None)
-    if not quiz: return 
-    
-    d = quiz if 'chat_id' in quiz else quiz.get("data", {})
-    chat_id = d.get("chat_id")
-    quiz_id = quiz.get("id")
-    correct_ans = d.get("correct_answer", "A")
-    correct_idx = ord(correct_ans) - 65 if correct_ans in "ABCD" else 0
-    
-    is_correct = (len(pa.option_ids) == 1 and pa.option_ids[0] == correct_idx)
-    
-    if await already_answered(chat_id, quiz_id, pa.user.id): return
-    await mark_answered(chat_id, quiz_id, pa.user.id)
-    await update_score(pa.user.id, chat_id, pa.user.username or pa.user.first_name, pa.user.first_name, is_correct)
+    for q in quizzes:
+        d = q if 'chat_id' in q else q.get("data", {})
+        if str(d.get("poll_id")) == str(pa.poll_id):
+            cid, qid = d.get("chat_id"), q.get("id")
+            if await already_answered(cid, qid, pa.user.id): return
+            await mark_answered(cid, qid, pa.user.id)
+            correct_ans = d.get("correct_answer", "A")
+            correct_idx = ord(correct_ans) - 65 if correct_ans in "ABCD" else 0
+            is_correct = (len(pa.option_ids) == 1 and pa.option_ids[0] == correct_idx)
+            await update_score(pa.user.id, cid, pa.user.username or pa.user.first_name, pa.user.first_name, is_correct)
+            return
+            
+    logger.error(f"Could not find quiz for poll {pa.poll_id}")
 
 # -------------------- ADMIN COMMANDS --------------------
 async def members_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -348,7 +365,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type == "private":
         await log_user(update.effective_user.id, update.effective_user.username, update.effective_user.first_name)
         
-        # Show Admin Panel
         if str(update.effective_user.id).strip() == ADMIN_ID:
             admin_text = (
                 "👑 <b>Admin Panel</b>\n\n"
@@ -362,7 +378,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             await update.message.reply_text(admin_text, parse_mode="HTML")
         else:
-            # Help admin find their ID if they haven't set it
             if not ADMIN_ID:
                 await update.message.reply_text(f"⚠️ Admin ID is not set in Render.\nYour ID is: `{update.effective_user.id}`", parse_mode="Markdown")
                 

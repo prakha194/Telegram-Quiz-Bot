@@ -305,6 +305,42 @@ async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE)
             break
 
 # -------------------- Command Handlers --------------------
+async def groups_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    groups = await pg_fetch_all("groups")
+    if not groups: return await update.message.reply_text("No groups in database yet.")
+    lines = ["📋 <b>Groups in database</b>\n"]
+    for g in groups:
+        d = g if 'chat_id' in g else g.get('data', {})
+        if str(d.get('chat_id')) == "0": continue
+        lines.append(f"{'✅' if d.get('is_active') else '❌'} <code>{d.get('chat_id')}</code> — {d.get('chat_title') or 'Untitled'}")
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+async def groupinfo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args: return await update.message.reply_text("Usage: <code>/groupinfo &lt;chat_id or name&gt;</code>", parse_mode="HTML")
+    await _show_group_info(update.effective_message, context.bot, " ".join(context.args), edit=False)
+
+async def groupinfo_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await _show_group_info(query.message, context.bot, query.data.split(":", 1)[1], edit=True)
+
+async def _show_group_info(message, bot, query, edit=False):
+    groups = await pg_fetch_all("groups")
+    row = next((g for g in groups if query.lower() in str(g.get("chat_title", g.get("data", {}).get("chat_title", ""))).lower() or str(g.get("chat_id", g.get("data", {}).get("chat_id"))) == str(query)), None)
+    if not row: return await (message.edit_text(f"❌ No group found matching: <code>{query}</code>", parse_mode="HTML") if edit else message.reply_text(f"❌ No group found matching: <code>{query}</code>", parse_mode="HTML"))
+    d = row if 'chat_id' in row else row.get('data', {})
+    lines = [f"📌 <b>{d.get('chat_title') or 'Untitled'}</b>", f"ID: <code>{d.get('chat_id')}</code>", f"Active: {'✅' if d.get('is_active') else '❌'}"]
+    try:
+        chat = await bot.get_chat(d.get('chat_id'))
+        lines.append(f"\nType: {chat.type}")
+        if chat.username: lines.append(f"Username: @{chat.username}")
+        try: lines.append(f"Members: {await bot.get_chat_member_count(d.get('chat_id'))}")
+        except: pass
+    except Exception as e:
+        lines.append(f"\n⚠️ Cannot reach chat: <code>{e}</code>")
+        return await (message.edit_text("\n".join(lines), parse_mode="HTML") if edit else message.reply_text("\n".join(lines), parse_mode="HTML"))
+    await (message.edit_text("\n".join(lines), parse_mode="HTML") if edit else message.reply_text("\n".join(lines), parse_mode="HTML"))
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type == "private":
         # Log the user who started the bot privately

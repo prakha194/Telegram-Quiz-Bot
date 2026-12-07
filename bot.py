@@ -27,8 +27,8 @@ FREEMODEL_API_KEY = os.getenv("FREEMODEL_API_KEY")
 RELAYPG_BASE_URL = os.getenv("RELAYPG_BASE_URL") or os.getenv("PG_BRIDGE_BASE_URL")
 RELAYPG_TOKEN = os.getenv("RELAYPG_TOKEN") or os.getenv("PG_BRIDGE_TOKEN")
 
-# --- ADMIN ID (ADD THIS IN RENDER!) ---
-ADMIN_ID = os.getenv("ADMIN_ID") 
+# --- ADMIN ID ---
+ADMIN_ID = str(os.getenv("ADMIN_ID", "")).strip()
 
 FREEMODEL_URL = "https://freemodel.in/v1/chat/completions"
 FREEMODEL_MODEL = "deepseek-v4.1-flash-1017"
@@ -46,14 +46,11 @@ async def pg_fetch_all(collection):
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(url, headers=headers, timeout=10) as resp:
-                if resp.status == 404:
-                    return [] 
-                if resp.status != 200:
-                    return []
+                if resp.status == 404: return [] 
+                if resp.status != 200: return []
                 data = await resp.json()
                 return data.get("records", [])
-    except Exception:
-        return []
+    except Exception: return []
 
 async def pg_create(collection, data):
     url = f"{RELAYPG_BASE_URL}/collections/{collection}/records"
@@ -78,46 +75,30 @@ async def log_user(user_id, username, first_name):
     users = await pg_fetch_all("users")
     existing = next((u for u in users if str(u.get("user_id", u.get("data", {}).get("user_id"))) == str(user_id)), None)
     if not existing:
-        await pg_create("users", {
-            "user_id": user_id, 
-            "username": username or "", 
-            "first_name": first_name or "",
-            "join_date": datetime.now().isoformat()
-        })
-        logger.info(f"Logged new user: {user_id} ({first_name})")
+        await pg_create("users", {"user_id": user_id, "username": username or "", "first_name": first_name or "", "join_date": datetime.now().isoformat()})
 
 async def add_group(chat_id, chat_title):
     groups = await pg_fetch_all("groups")
     existing = next((g for g in groups if str(g.get("chat_id", g.get("data", {}).get("chat_id"))) == str(chat_id)), None)
-    if existing:
-        rec_id = existing.get("id")
-        await pg_update("groups", rec_id, {"chat_id": chat_id, "chat_title": chat_title, "is_active": True})
-    else:
-        await pg_create("groups", {"chat_id": chat_id, "chat_title": chat_title, "is_active": True, "last_quiz_at": 0})
-        logger.info(f"Added new group: {chat_id} ({chat_title})")
+    if existing: await pg_update("groups", existing.get("id"), {"chat_id": chat_id, "chat_title": chat_title, "is_active": True})
+    else: await pg_create("groups", {"chat_id": chat_id, "chat_title": chat_title, "is_active": True, "last_quiz_at": 0})
 
 async def remove_group(chat_id):
     groups = await pg_fetch_all("groups")
     existing = next((g for g in groups if str(g.get("chat_id", g.get("data", {}).get("chat_id"))) == str(chat_id)), None)
-    if existing:
-        await pg_update("groups", existing.get("id"), {"is_active": False})
+    if existing: await pg_update("groups", existing.get("id"), {"is_active": False})
 
 async def get_active_groups():
     groups = await pg_fetch_all("groups")
     return [g if 'chat_id' in g else g.get("data") for g in groups if (g.get("is_active") or g.get("data", {}).get("is_active")) is True]
 
-async def save_quiz(chat_id, question, correct, options):
-    data = {"chat_id": chat_id, "question": question, "correct_answer": correct, "options": options}
+async def save_quiz(chat_id, question, correct, options, poll_id):
+    data = {"chat_id": chat_id, "question": question, "correct_answer": correct, "options": options, "poll_id": poll_id}
     return await pg_create("quiz_history", data)
 
 async def already_answered(chat_id, quiz_id, user_id):
     answers = await pg_fetch_all("quiz_answers")
-    return any(
-        str(a.get("chat_id", a.get("data", {}).get("chat_id"))) == str(chat_id) and 
-        str(a.get("quiz_id", a.get("data", {}).get("quiz_id"))) == str(quiz_id) and 
-        str(a.get("user_id", a.get("data", {}).get("user_id"))) == str(user_id) 
-        for a in answers
-    )
+    return any(str(a.get("chat_id", a.get("data", {}).get("chat_id"))) == str(chat_id) and str(a.get("quiz_id", a.get("data", {}).get("quiz_id"))) == str(quiz_id) and str(a.get("user_id", a.get("data", {}).get("user_id"))) == str(user_id) for a in answers)
 
 async def mark_answered(chat_id, quiz_id, user_id):
     await pg_create("quiz_answers", {"chat_id": chat_id, "quiz_id": quiz_id, "user_id": user_id})
@@ -125,7 +106,6 @@ async def mark_answered(chat_id, quiz_id, user_id):
 async def update_score(user_id, chat_id, username, first_name, is_correct):
     scores = await pg_fetch_all("user_scores")
     existing = next((s for s in scores if str(s.get("user_id", s.get("data", {}).get("user_id"))) == str(user_id) and str(s.get("chat_id", s.get("data", {}).get("chat_id"))) == str(chat_id)), None)
-    
     if existing:
         d = existing if 'user_id' in existing else existing.get("data", {})
         d["correct_answers"] = d.get("correct_answers", 0) + (1 if is_correct else 0)
@@ -135,10 +115,7 @@ async def update_score(user_id, chat_id, username, first_name, is_correct):
         d["first_name"] = first_name or ""
         await pg_update("user_scores", existing.get("id"), d)
     else:
-        await pg_create("user_scores", {
-            "user_id": user_id, "chat_id": chat_id, "username": username or "", "first_name": first_name or "",
-            "correct_answers": 1 if is_correct else 0, "wrong_answers": 0 if is_correct else 1, "total_attempts": 1
-        })
+        await pg_create("user_scores", {"user_id": user_id, "chat_id": chat_id, "username": username or "", "first_name": first_name or "", "correct_answers": 1 if is_correct else 0, "wrong_answers": 0 if is_correct else 1, "total_attempts": 1})
 
 async def get_global_stats(user_id):
     scores = await pg_fetch_all("user_scores")
@@ -188,7 +165,7 @@ async def generate_quiz():
             async with aiohttp.ClientSession() as session:
                 async with session.post(FREEMODEL_URL, headers=headers, json=payload, timeout=30) as resp:
                     data = await resp.json()
-                    if 'choices' not in data or not data['choices']:
+                    if 'choices' not in data or not data['choices']: 
                         await asyncio.sleep(2)
                         continue
                     text = data['choices'][0]['message']['content']
@@ -202,8 +179,7 @@ async def generate_quiz():
                             if ans and ans[0] in 'ABCD': ans = ans[0]
                     if q and len(opts) == 4 and ans in 'ABCD':
                         return {'question': q, 'options': opts, 'correct_letter': ans, 'correct_index': ord(ans) - 65}
-        except Exception as e:
-            logger.error(f"FreeModel exception (attempt {attempt+1}): {e}")
+        except Exception as e: logger.error(f"FreeModel exception (attempt {attempt+1}): {e}")
         await asyncio.sleep(2)
     raise Exception("FreeModel API failed after 3 attempts")
 
@@ -222,8 +198,7 @@ async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.edit_text(f"❌ FreeModel FAILED\n\nStatus: {status}\nError: {err}")
             return
         await msg.edit_text(f"✅ FreeModel OK\n\nReply: {data['choices'][0]['message']['content'].strip()}")
-    except Exception as e:
-        await msg.edit_text(f"❌ FreeModel EXCEPTION\n\nError: {e}")
+    except Exception as e: await msg.edit_text(f"❌ FreeModel EXCEPTION\n\nError: {e}")
 
 # -------------------- Helpers --------------------
 async def delete_later(bot, chat_id, msg_id, delay=30):
@@ -237,7 +212,7 @@ def format_rank(rank): return {1: "🥇", 2: "🥈", 3: "🥉"}.get(rank, f"#{ra
 async def send_quiz(chat_id, title, bot):
     quiz = await generate_quiz()
     sent = await bot.send_poll(chat_id=chat_id, question=quiz['question'], options=quiz['options'], type=Poll.QUIZ, correct_option_id=quiz['correct_index'], is_anonymous=False, explanation=f"Correct: {quiz['correct_letter']} - {quiz['options'][quiz['correct_index']]}", open_period=1800)
-    qid = await save_quiz(chat_id, quiz['question'], quiz['correct_letter'], quiz['options'])
+    qid = await save_quiz(chat_id, quiz['question'], quiz['correct_letter'], quiz['options'], sent.poll.id)
     active_polls[chat_id] = {'msg_id': sent.message_id, 'poll_id': sent.poll.id, 'quiz_id': qid, 'correct': quiz['correct_index']}
 
 async def quiz_loop(chat_id, chat_title):
@@ -252,10 +227,8 @@ async def quiz_loop(chat_id, chat_title):
             wait_time = 1800 - elapsed
             logger.info(f"Waiting {wait_time}s before next quiz for {chat_id}")
             await asyncio.sleep(wait_time)
-        else:
-            logger.info(f"Sending immediate quiz to {chat_id} (no previous quiz or 30m passed)")
-
-        # Delete the OLD poll before sending the NEW one
+        
+        # Delete OLD poll
         if chat_id in active_polls and 'msg_id' in active_polls[chat_id]:
             try: await application.bot.delete_message(chat_id, active_polls[chat_id]['msg_id'])
             except: pass
@@ -264,22 +237,18 @@ async def quiz_loop(chat_id, chat_title):
         try:
             if next_quiz:
                 sent = await application.bot.send_poll(chat_id=chat_id, question=next_quiz['question'], options=next_quiz['options'], type=Poll.QUIZ, correct_option_id=next_quiz['correct_index'], is_anonymous=False, explanation=f"Correct: {next_quiz['correct_letter']} - {next_quiz['options'][next_quiz['correct_index']]}", open_period=1800)
-                qid = await save_quiz(chat_id, next_quiz['question'], next_quiz['correct_letter'], next_quiz['options'])
+                qid = await save_quiz(chat_id, next_quiz['question'], next_quiz['correct_letter'], next_quiz['options'], sent.poll.id)
                 active_polls[chat_id] = {'msg_id': sent.message_id, 'poll_id': sent.poll.id, 'quiz_id': qid, 'correct': next_quiz['correct_index']}
                 next_quiz = None
             else:
                 await send_quiz(chat_id, chat_title, application.bot)
             
-            # Record that we just sent a quiz
-            if group_record_id: 
-                await pg_update("groups", group_record_id, {"last_quiz_at": int(time.time())})
-                
+            if group_record_id: await pg_update("groups", group_record_id, {"last_quiz_at": int(time.time())})
         except Exception as e:
             logger.error(f"Failed to send quiz to {chat_id}: {e}")
             await asyncio.sleep(60)
             continue
 
-        # Pre-generate next quiz while waiting
         try: next_quiz = await generate_quiz()
         except Exception: next_quiz = None
 
@@ -292,36 +261,44 @@ def unschedule_group(chat_id):
         group_tasks[chat_id].cancel()
         del group_tasks[chat_id]
 
-# -------------------- Poll Answer --------------------
+# -------------------- Poll Answer (Fixed to work after restarts) --------------------
 async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     pa = update.poll_answer
     if not pa.option_ids: return
-    for cid, data in list(active_polls.items()):
-        if data['poll_id'] == pa.poll_id:
-            if await already_answered(cid, data['quiz_id'], pa.user.id): return
-            await mark_answered(cid, data['quiz_id'], pa.user.id)
-            await update_score(pa.user.id, cid, pa.user.username or pa.user.first_name, pa.user.first_name, (len(pa.option_ids) == 1 and pa.option_ids[0] == data['correct']))
-            break
+    
+    # Find the quiz in the database using the poll_id so we don't rely on memory
+    quizzes = await pg_fetch_all("quiz_history")
+    quiz = next((q for q in quizzes if str(q.get("poll_id", q.get("data", {}).get("poll_id"))) == str(pa.poll_id)), None)
+    if not quiz: return 
+    
+    d = quiz if 'chat_id' in quiz else quiz.get("data", {})
+    chat_id = d.get("chat_id")
+    quiz_id = quiz.get("id")
+    correct_ans = d.get("correct_answer", "A")
+    correct_idx = ord(correct_ans) - 65 if correct_ans in "ABCD" else 0
+    
+    is_correct = (len(pa.option_ids) == 1 and pa.option_ids[0] == correct_idx)
+    
+    if await already_answered(chat_id, quiz_id, pa.user.id): return
+    await mark_answered(chat_id, quiz_id, pa.user.id)
+    await update_score(pa.user.id, chat_id, pa.user.username or pa.user.first_name, pa.user.first_name, is_correct)
 
 # -------------------- ADMIN COMMANDS --------------------
 async def members_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if str(update.effective_user.id) != ADMIN_ID: return
+    if str(update.effective_user.id).strip() != ADMIN_ID: return await update.message.reply_text("❌ You are not the admin.")
     users = await pg_fetch_all("users")
     if not users: return await update.message.reply_text("No users yet.")
-    
     text = f"👥 <b>Total Users: {len(users)}</b>\n\n"
-    for i, u in enumerate(users[:30]): # Show up to 30 users
+    for i, u in enumerate(users[:30]):
         d = u if 'user_id' in u else u.get('data', {})
         if str(d.get('user_id')) == "0": continue
         text += f"{i+1}. {d.get('first_name')} (@{d.get('username')}) - <code>{d.get('user_id')}</code>\n"
-        
     if len(users) > 30: text += "\n<i>...and more.</i>"
     await update.message.reply_text(text, parse_mode="HTML")
 
 async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if str(update.effective_user.id) != ADMIN_ID: return
+    if str(update.effective_user.id).strip() != ADMIN_ID: return
     if not context.args: return await update.message.reply_text("Usage: <code>/broadcast &lt;message&gt;</code>", parse_mode="HTML")
-    
     msg_text = " ".join(context.args)
     users = await pg_fetch_all("users")
     sent = 0
@@ -333,14 +310,13 @@ async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             try:
                 await context.bot.send_message(chat_id=uid, text=f"📢 <b>Admin Broadcast:</b>\n\n{msg_text}", parse_mode="HTML")
                 sent += 1
-                await asyncio.sleep(0.05) # Prevent hitting rate limits
+                await asyncio.sleep(0.05)
             except: pass
     await msg.edit_text(f"✅ Broadcast sent to {sent} users.")
 
 async def broadcast_groups_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if str(update.effective_user.id) != ADMIN_ID: return
+    if str(update.effective_user.id).strip() != ADMIN_ID: return
     if not context.args: return await update.message.reply_text("Usage: <code>/broadcast_groups &lt;message&gt;</code>", parse_mode="HTML")
-    
     msg_text = " ".join(context.args)
     groups = await pg_fetch_all("groups")
     sent = 0
@@ -356,9 +332,8 @@ async def broadcast_groups_cmd(update: Update, context: ContextTypes.DEFAULT_TYP
             except: pass
     await msg.edit_text(f"✅ Broadcast sent to {sent} groups.")
 
-# -------------------- General Commands --------------------
 async def groups_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if str(update.effective_user.id) != ADMIN_ID: return
+    if str(update.effective_user.id).strip() != ADMIN_ID: return
     groups = await pg_fetch_all("groups")
     if not groups: return await update.message.reply_text("No groups in database yet.")
     lines = ["📋 <b>Groups in database</b>\n"]
@@ -368,11 +343,13 @@ async def groups_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append(f"{'✅' if d.get('is_active') else '❌'} <code>{d.get('chat_id')}</code> — {d.get('chat_title') or 'Untitled'}")
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
+# -------------------- General Commands --------------------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type == "private":
         await log_user(update.effective_user.id, update.effective_user.username, update.effective_user.first_name)
         
-        if str(update.effective_user.id) == ADMIN_ID:
+        # Show Admin Panel
+        if str(update.effective_user.id).strip() == ADMIN_ID:
             admin_text = (
                 "👑 <b>Admin Panel</b>\n\n"
                 "<b>Available Commands:</b>\n"
@@ -385,6 +362,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             await update.message.reply_text(admin_text, parse_mode="HTML")
         else:
+            # Help admin find their ID if they haven't set it
+            if not ADMIN_ID:
+                await update.message.reply_text(f"⚠️ Admin ID is not set in Render.\nYour ID is: `{update.effective_user.id}`", parse_mode="Markdown")
+                
             kb = [[InlineKeyboardButton("Add me to a group", url=f"https://t.me/{context.bot.username}?startgroup=true")], [InlineKeyboardButton("My Global Stats", callback_data="my_stats")]]
             await update.message.reply_text("Hey! I'm Albert. I send short quizzes in groups.\n\nClick below to add me or check your stats.", reply_markup=InlineKeyboardMarkup(kb))
     else:

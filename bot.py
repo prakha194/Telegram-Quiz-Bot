@@ -91,7 +91,6 @@ async def log_user(user_id, username, first_name):
     if not existing:
         await pg_create("users", {"user_id": user_id, "username": username or "", "first_name": first_name or "", "join_date": datetime.now().isoformat()})
 
-# --- Secretary DB Functions ---
 async def add_secretary(user_id):
     secs = await pg_fetch_all("secretaries")
     if not any(str(s.get("user_id", s.get("data", {}).get("user_id"))) == str(user_id) for s in secs):
@@ -111,7 +110,6 @@ async def is_secretary(user_id):
     secs = await get_secretaries()
     return any(str(s.get("user_id")) == str(user_id) for s in secs)
 
-# --- Pre-Answer DB Functions ---
 async def set_pre_answer(user_id, text):
     pas = await pg_fetch_all("pre_answers")
     existing = next((p for p in pas if str(p.get("user_id", p.get("data", {}).get("user_id"))) == str(user_id)), None)
@@ -128,7 +126,6 @@ async def clear_pre_answer(user_id):
     existing = next((p for p in pas if str(p.get("user_id", p.get("data", {}).get("user_id"))) == str(user_id)), None)
     if existing: await pg_delete("pre_answers", existing.get("id"))
 
-# --- Group & Quiz DB Functions ---
 async def add_group(chat_id, chat_title):
     groups = await pg_fetch_all("groups")
     existing = next((g for g in groups if str(g.get("chat_id", g.get("data", {}).get("chat_id"))) == str(chat_id)), None)
@@ -245,8 +242,7 @@ async def generate_secretary_reply(original_msg, user_name):
                 data = await resp.json()
                 if 'choices' in data and data['choices']:
                     return data['choices'][0]['message']['content'].strip()
-    except Exception as e:
-        logger.error(f"Secretary AI exception: {e}")
+    except Exception as e: logger.error(f"Secretary AI exception: {e}")
     return "I am currently away, but I will get back to you soon."
 
 # -------------------- Quiz Sender & Loop --------------------
@@ -310,27 +306,21 @@ async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE)
 async def handle_secretary_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     if not msg or not msg.text: return
-    
     user_id = msg.from_user.id
     is_priv = update.effective_chat.type == "private"
-    
-    # Check if this user is a secretary or admin
     if not await is_secretary(user_id): return
 
-    # Check if pre-answer mode is active
     pre_ans = await get_pre_answer(user_id)
     if pre_ans:
         await msg.reply_text(pre_ans)
         return
 
-    # If in a group, only reply if they are mentioned or replied to
     if not is_priv:
         bot_username = context.bot.username
         is_reply_to_me = msg.reply_to_message and msg.reply_to_message.from_user.id == context.bot.id
         is_mentioned = msg.text and f"@{bot_username}" in msg.text
         if not is_reply_to_me and not is_mentioned: return
 
-    # Generate AI reply
     reply = await generate_secretary_reply(msg.text, msg.from_user.first_name)
     await msg.reply_text(reply)
 
@@ -342,7 +332,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if chat.type == "private":
         await log_user(user.id, user.username, user.first_name)
         
-        # Handle Inline Stats Link
         if context.args and context.args[0] == "stats":
             stats = await get_global_stats(user.id)
             acc = round(stats['correct'] * 100.0 / max(stats['total'], 1), 1)
@@ -350,7 +339,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             text = f"🎯 Your Global Stats\n\n👤 Name: {user.first_name}\n✅ Correct: {stats['correct']}\n❌ Wrong: {stats['wrong']}\n🎮 Attempts: {stats['total']}\n📊 Accuracy: {acc}%\n🏆 Global Rank: {format_rank(rank)}"
             return await update.message.reply_text(text)
 
-        # Secretary Menu
         if await is_secretary(user.id):
             kb = [
                 [InlineKeyboardButton("Add me to a group", url=f"https://t.me/{context.bot.username}?startgroup=true")],
@@ -361,20 +349,24 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(f"👑 Welcome back, Secretary {user.first_name}!\n\nYou have full access to Secretary Mode. Use the buttons below or type commands.", reply_markup=InlineKeyboardMarkup(kb))
             return
             
-        # Admin Panel
         if str(user.id) == ADMIN_ID:
             admin_text = (
                 "👑 <b>Admin Panel</b>\n\n"
+                "<b>General Commands:</b>\n"
                 "/start - Show this panel\n"
                 "/mystats - Your Global Stats\n"
+                "/test - Test FreeModel API\n\n"
+                "<b>Admin Commands:</b>\n"
                 "/members - List all users\n"
                 "/groups - List all groups\n"
                 "/broadcast - Message all users\n"
-                "/broadcast_groups - Message all groups\n"
+                "/broadcast_groups - Message all groups\n\n"
+                "<b>Secretary Settings:</b>\n"
                 "/allow_secretary - Grant someone Secretary rights\n"
                 "/remove_secretary - Remove someone's rights\n"
                 "/secretary_list - Show all secretaries\n"
-                "/test - Test FreeModel API\n"
+                "/pre_answer - Set text to auto-reply (Secretary only)\n"
+                "/stop_pre_answer - Stop pre-answer mode (Secretary only)"
             )
             await update.message.reply_text(admin_text, parse_mode="HTML")
             return
@@ -383,12 +375,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Hey! I'm Albert. I send short quizzes in groups.\n\nClick below to add me or check your stats.", reply_markup=InlineKeyboardMarkup(kb))
     
     else:
-        # Group Start Command
-        try: await update.message.delete() # Delete user command
+        try: await update.message.delete() 
         except: pass
         cid, title = chat.id, chat.title or "Group"
         await add_group(cid, title)
-        
         inline_link = f"<a href='https://t.me/{context.bot.username}?start=stats'>Click here to check your personal Global Stats</a>"
         msg = await update.message.reply_text(f"Hey! I'll send short quizzes every 30 minutes.\nUse /stats and /leaderboard.\n\n{inline_link}", parse_mode="HTML")
         asyncio.create_task(delete_later(context.bot, cid, msg.message_id, 60))
@@ -398,13 +388,11 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type == "private": return await update.message.reply_text("Use /stats inside a group where I am added.")
     try: await update.message.delete()
     except: pass
-    
     cid = update.effective_chat.id
     scores, quizzes = await pg_fetch_all("user_scores"), await pg_fetch_all("quiz_history")
     participants = len(set(str(s.get("user_id", s.get("data", {}).get("user_id"))) for s in scores if str(s.get("chat_id", s.get("data", {}).get("chat_id"))) == str(cid)))
     q_count = len([q for q in quizzes if str(q.get("chat_id", q.get("data", {}).get("chat_id"))) == str(cid)])
     answers = sum(s.get("total_attempts", s.get("data", {}).get("total_attempts", 0)) for s in scores if str(s.get("chat_id", s.get("data", {}).get("chat_id"))) == str(cid))
-    
     inline_link = f"\n\n<a href='https://t.me/{context.bot.username}?start=stats'>Click here to check your personal Global Stats</a>"
     msg = await update.effective_message.reply_text(f"{update.effective_chat.title or 'This group'} Stats\nParticipants: {participants}\nQuizzes sent: {q_count}\nTotal answers: {answers}{inline_link}", parse_mode="HTML")
     asyncio.create_task(delete_later(context.bot, cid, msg.message_id, 60))
@@ -413,7 +401,6 @@ async def leaderboard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type == "private": return await update.message.reply_text("Use /leaderboard inside a group where I am added.")
     try: await update.message.delete()
     except: pass
-
     cid = update.effective_chat.id
     group_rank = await get_group_global_rank(cid)
     lines = [f"Leaderboard - {update.effective_chat.title or 'This group'}"]
@@ -424,7 +411,6 @@ async def leaderboard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append("Top Members")
         for i, m in enumerate(members, 1): lines.append(f"#{i} {m['first_name'] or 'Anonymous'}")
     else: lines.append("No answers yet. Answer a quiz to appear here!")
-    
     inline_link = f"\n\n<a href='https://t.me/{context.bot.username}?start=stats'>Click here to check your personal Global Stats</a>"
     msg = await update.effective_message.reply_text("\n".join(lines) + inline_link, parse_mode="HTML")
     asyncio.create_task(delete_later(context.bot, cid, msg.message_id, 60))
@@ -449,7 +435,6 @@ async def my_stats_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else: text = f"🎯 Your Global Stats\n\n👤 Name: {user.first_name}\nNo quizzes answered yet. Join a group and answer a quiz! 🚀"
     await context.bot.send_message(chat_id=user.id, text=text)
 
-# --- Admin & Secretary Specific Commands ---
 async def allow_secretary_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_user.id) != ADMIN_ID: return
     await update.message.reply_text("Send me the User ID of the person you want to make a Secretary.")
@@ -460,8 +445,7 @@ async def receive_allow_sec(update: Update, context: ContextTypes.DEFAULT_TYPE):
         uid = int(update.message.text.strip())
         await add_secretary(uid)
         await update.message.reply_text(f"✅ User {uid} is now a Secretary.")
-    except ValueError:
-        await update.message.reply_text("❌ Invalid ID. Cancelled.")
+    except ValueError: await update.message.reply_text("❌ Invalid ID. Cancelled.")
     return ConversationHandler.END
 
 async def remove_secretary_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -474,8 +458,7 @@ async def receive_remove_sec(update: Update, context: ContextTypes.DEFAULT_TYPE)
         uid = int(update.message.text.strip())
         await remove_secretary(uid)
         await update.message.reply_text(f"✅ User {uid} removed from Secretary list.")
-    except ValueError:
-        await update.message.reply_text("❌ Invalid ID. Cancelled.")
+    except ValueError: await update.message.reply_text("❌ Invalid ID. Cancelled.")
     return ConversationHandler.END
 
 async def secretary_list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -485,10 +468,9 @@ async def secretary_list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE)
     text = "📋 <b>Secretary List:</b>\n" + "\n".join([f"• <code>{s.get('user_id')}</code>" for s in secs])
     await update.message.reply_text(text, parse_mode="HTML")
 
-# --- Pre-Answer Setup ---
 async def pre_ans_mode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_secretary(update.effective_user.id): return
-    await update.message.reply_text("Send me the exact text you want the bot to reply with automatically. (Send /cancel to abort).")
+    await update.message.reply_text("Send me the exact text you want the bot to reply with automatically.")
     return PRE_ANSWER_TEXT
 
 async def receive_pre_ans(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -501,18 +483,16 @@ async def stop_pre_ans_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await clear_pre_answer(update.effective_user.id)
     await update.message.reply_text("✅ Pre-answer mode stopped. Bot is back to AI Secretary mode.")
 
-# --- Inline Buttons for Pre-Answer ---
 async def pre_ans_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     if query.data == "pre_ans_mode":
-        await query.message.reply_text("Send me the exact text you want the bot to reply with automatically. (Send /cancel to abort).")
-        # Note: Callback queries can't set ConversationHandler state easily without extra work, so we'll just use the command for now.
+        await query.message.reply_text("Please type the command `/pre_answer` to set your auto-reply text.")
     elif query.data == "stop_pre_ans":
         await clear_pre_answer(query.from_user.id)
         await query.message.reply_text("✅ Pre-answer mode stopped. Bot is back to AI Secretary mode.")
 
-# -------------------- Broadcast System --------------------
+# -------------------- Broadcast Logic --------------------
 async def broadcast_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_user.id).strip() != ADMIN_ID: return ConversationHandler.END
     context.user_data['broadcast_target'] = 'users'
@@ -595,7 +575,6 @@ async def groups_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append(f"{'✅' if d.get('is_active') else '❌'} <code>{d.get('chat_id')}</code> — {d.get('chat_title') or 'Untitled'}")
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
-# --- Group Add/Leave ---
 async def group_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for member in update.message.new_chat_members:
         if member.id == context.bot.id:
@@ -613,7 +592,6 @@ async def group_leave(update: Update, context: ContextTypes.DEFAULT_TYPE):
     active_polls.pop(cid, None)
     unschedule_group(cid)
 
-# -------------------- Helpers --------------------
 async def delete_later(bot, chat_id, msg_id, delay=30):
     await asyncio.sleep(delay)
     try: await bot.delete_message(chat_id, msg_id)
@@ -636,10 +614,8 @@ def index(): return "Bot running"
 async def main():
     global application, main_loop
     main_loop = asyncio.get_running_loop()
-    
     application = Application.builder().token(BOT_TOKEN).build()
     
-    # Conversation Handlers
     conv_broadcast = ConversationHandler(
         entry_points=[CommandHandler("broadcast", broadcast_start), CommandHandler("broadcast_groups", broadcast_groups_start)],
         states={BROADCAST_MSG: [MessageHandler(filters.ALL & ~filters.COMMAND, receive_broadcast_msg)]},
@@ -668,8 +644,8 @@ async def main():
     
     application.add_handler(CallbackQueryHandler(handle_broadcast_signature, pattern="^bcast_sig_"))
     application.add_handler(CallbackQueryHandler(pre_ans_button, pattern="^(pre_ans_mode|stop_pre_ans)$"))
+    application.add_handler(CallbackQueryHandler(my_stats_callback, pattern="^my_stats$"))
     
-    # Commands
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("mystats", mystats_cmd))
     application.add_handler(CommandHandler("groups", groups_cmd))
@@ -679,15 +655,9 @@ async def main():
     application.add_handler(CommandHandler("secretary_list", secretary_list_cmd))
     application.add_handler(CommandHandler("stop_pre_answer", stop_pre_ans_cmd))
     
-    # Callback & Polls
-    application.add_handler(CallbackQueryHandler(my_stats_callback, pattern="^my_stats$"))
     application.add_handler(PollAnswerHandler(handle_poll_answer))
-    
-    # Group Add/Leave
     application.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, group_add))
     application.add_handler(MessageHandler(filters.StatusUpdate.LEFT_CHAT_MEMBER, group_leave))
-    
-    # Secretary Handler (Must be added LAST so it doesn't block commands)
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_secretary_message))
     
     await application.initialize()
@@ -710,6 +680,6 @@ if __name__ == "__main__":
     loop.run_until_complete(main())
     threading.Thread(target=run_flask, daemon=True).start()
     try:
-        loop.forever()
+        loop.run_forever()
     except KeyboardInterrupt:
         loop.run_until_complete(application.stop())

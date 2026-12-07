@@ -14,6 +14,7 @@ from telegram.ext import (
     CallbackQueryHandler,
     MessageHandler,
     PollAnswerHandler,
+    ConversationHandler,
     filters,
     ContextTypes
 )
@@ -39,6 +40,9 @@ active_polls = {}
 group_tasks = {}
 application = None
 main_loop = None
+
+# --- Broadcast States ---
+BROADCAST_MSG = 1
 
 # -------------------- RelayPG Database Helpers --------------------
 async def pg_fetch_all(collection):
@@ -96,7 +100,6 @@ async def get_active_groups():
     return [g if 'chat_id' in g else g.get("data") for g in groups if (g.get("is_active") or g.get("data", {}).get("is_active")) is True]
 
 async def save_quiz(chat_id, question, correct, options, poll_id):
-    # We convert options to JSON string so RelayPG doesn't mess up the array
     data = {"chat_id": chat_id, "question": question, "correct_answer": correct, "options": json.dumps(options), "poll_id": str(poll_id)}
     return await pg_create("quiz_history", data)
 
@@ -212,7 +215,7 @@ async def delete_later(bot, chat_id, msg_id, delay=30):
 
 def format_rank(rank): return {1: "🥇", 2: "🥈", 3: "🥉"}.get(rank, f"#{rank}")
 
-# -------------------- Quiz Sender (Fixed Spam) --------------------
+# -------------------- Quiz Sender --------------------
 async def send_quiz(chat_id, title, bot):
     quiz = await generate_quiz()
     sent = await bot.send_poll(chat_id=chat_id, question=quiz['question'], options=quiz['options'], type=Poll.QUIZ, correct_option_id=quiz['correct_index'], is_anonymous=False, explanation=f"Correct: {quiz['correct_letter']} - {quiz['options'][quiz['correct_index']]}", open_period=1800)
@@ -230,10 +233,8 @@ async def quiz_loop(chat_id, chat_title):
             elapsed = int(time.time()) - last_quiz_at
             if elapsed < 1800 and last_quiz_at > 0:
                 wait_time = 1800 - elapsed
-                logger.info(f"Waiting {wait_time}s before next quiz for {chat_id}")
                 await asyncio.sleep(wait_time)
             
-            # Delete OLD poll before sending the NEW one
             if chat_id in active_polls and 'msg_id' in active_polls[chat_id]:
                 try: await application.bot.delete_message(chat_id, active_polls[chat_id]['msg_id'])
                 except: pass
@@ -247,17 +248,14 @@ async def quiz_loop(chat_id, chat_title):
             else:
                 await send_quiz(chat_id, chat_title, application.bot)
             
-            # Record timestamp in DB
             if group_record_id: 
                 await pg_update("groups", group_record_id, {"last_quiz_at": int(time.time())})
                 
         except Exception as e:
             logger.error(f"Error in quiz loop for {chat_id}: {e}")
             
-        # MANDATORY SLEEP: This prevents spam loops even if an error occurs
         await asyncio.sleep(1800)
 
-        # Pre-generate next quiz
         try: next_quiz = await generate_quiz()
         except Exception: next_quiz = None
 
@@ -270,12 +268,11 @@ def unschedule_group(chat_id):
         group_tasks[chat_id].cancel()
         del group_tasks[chat_id]
 
-# -------------------- Poll Answer (Fixed Recording) --------------------
+# -------------------- Poll Answer --------------------
 async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     pa = update.poll_answer
     if not pa.option_ids: return
     
-    # 1. Try memory first
     for cid, data in list(active_polls.items()):
         if str(data.get('poll_id')) == str(pa.poll_id):
             if await already_answered(cid, data['quiz_id'], pa.user.id): return
@@ -284,7 +281,6 @@ async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE)
             await update_score(pa.user.id, cid, pa.user.username or pa.user.first_name, pa.user.first_name, is_correct)
             return
             
-    # 2. Fallback to Database (in case bot restarted)
     quizzes = await pg_fetch_all("quiz_history")
     for q in quizzes:
         d = q if 'chat_id' in q else q.get("data", {})
@@ -297,8 +293,82 @@ async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE)
             is_correct = (len(pa.option_ids) == 1 and pa.option_ids[0] == correct_idx)
             await update_score(pa.user.id, cid, pa.user.username or pa.user.first_name, pa.user.first_name, is_correct)
             return
+
+# -------------------- ADMIN BROADCAST LOGIC --------------------
+async def broadcast_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if str(update.effective_user.id).strip() != ADMIN_ID: return ConversationHandler.END
+    context.user_data['broadcast_target'] = 'users'
+    await update.message.reply_text("📢 **Broadcast to Users**\n\nPlease send or forward the message you want to broadcast.\n\n*(Tip: If you type a message, it sends exactly as is. If you forward a message, it will ask you about adding a signature).*", parse_mode="Markdown")
+    return BROADCAST_MSG
+
+async def broadcast_groups_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if str(update.effective_user.id).strip() != ADMIN_ID: return ConversationHandler.END
+    context.user_data['broadcast_target'] = 'groups'
+    await update.message.reply_text("📢 **Broadcast to Groups**\n\nPlease send or forward the message you want to broadcast.\n\n*(Tip: If you type a message, it sends exactly as is. If you forward a message, it will ask you about adding a signature).*", parse_mode="Markdown")
+    return BROADCAST_MSG
+
+async def receive_broadcast_msg(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    context.user_data['broadcast_msg'] = msg
+    
+    # Check if it's a forwarded message
+    is_forwarded = getattr(msg, 'forward_origin', None) is not None or getattr(msg, 'forward_from', None) is not None or getattr(msg, 'forward_from_chat', None) is not None
+    
+    if is_forwarded:
+        kb = [
+            [InlineKeyboardButton("Send WITH Signature", callback_data="bcast_sig_yes")],
+            [InlineKeyboardButton("Send WITHOUT Signature", callback_data="bcast_sig_no")]
+        ]
+        await msg.reply_text("You forwarded a message. Do you want to add the '📢 Admin Broadcast:' signature?", reply_markup=InlineKeyboardMarkup(kb))
+        return ConversationHandler.END
+    else:
+        # Typed message -> send directly without signature
+        await execute_broadcast(msg, context, has_sig=False)
+        return ConversationHandler.END
+
+async def handle_broadcast_signature(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    msg = context.user_data.get('broadcast_msg')
+    has_sig = (query.data == "bcast_sig_yes")
+    await query.message.delete()
+    await execute_broadcast(msg, context, has_sig=has_sig)
+    return ConversationHandler.END
+
+async def execute_broadcast(msg, context, has_sig):
+    target_type = context.user_data.get('broadcast_target', 'users')
+    msg_sent = await context.bot.send_message(chat_id=msg.chat_id, text="⏳ Broadcasting...")
+    
+    targets = []
+    if target_type == 'users':
+        users = await pg_fetch_all("users")
+        targets = [u.get("user_id", u.get("data", {}).get("user_id")) for u in users if u.get("user_id", u.get("data", {}).get("user_id")) != 0]
+    else:
+        groups = await pg_fetch_all("groups")
+        targets = [g.get("chat_id", g.get("data", {}).get("chat_id")) for g in groups if g.get("chat_id", g.get("data", {}).get("chat_id")) != 0 and g.get("is_active", g.get("data", {}).get("is_active"))]
+
+    sent = 0
+    for target in targets:
+        if not target: continue
+        try:
+            if has_sig:
+                await context.bot.send_message(chat_id=target, text="📢 <b>Admin Broadcast:</b>", parse_mode="HTML")
             
-    logger.error(f"Could not find quiz for poll {pa.poll_id}")
+            await context.bot.copy_message(chat_id=target, from_chat_id=msg.chat_id, message_id=msg.message_id)
+            sent += 1
+            await asyncio.sleep(0.05)
+        except Exception:
+            pass
+            
+    await msg_sent.edit_text(f"✅ Broadcast sent to {sent} {target_type}.")
+    context.user_data.pop('broadcast_target', None)
+    context.user_data.pop('broadcast_msg', None)
+
+async def cancel_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop('broadcast_target', None)
+    context.user_data.pop('broadcast_msg', None)
+    await update.message.reply_text("❌ Broadcast cancelled.")
+    return ConversationHandler.END
 
 # -------------------- ADMIN COMMANDS --------------------
 async def members_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -312,42 +382,6 @@ async def members_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text += f"{i+1}. {d.get('first_name')} (@{d.get('username')}) - <code>{d.get('user_id')}</code>\n"
     if len(users) > 30: text += "\n<i>...and more.</i>"
     await update.message.reply_text(text, parse_mode="HTML")
-
-async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if str(update.effective_user.id).strip() != ADMIN_ID: return
-    if not context.args: return await update.message.reply_text("Usage: <code>/broadcast &lt;message&gt;</code>", parse_mode="HTML")
-    msg_text = " ".join(context.args)
-    users = await pg_fetch_all("users")
-    sent = 0
-    msg = await update.message.reply_text("⏳ Broadcasting to users...")
-    for u in users:
-        d = u if 'user_id' in u else u.get('data', {})
-        uid = d.get("user_id")
-        if uid and str(uid) != "0":
-            try:
-                await context.bot.send_message(chat_id=uid, text=f"📢 <b>Admin Broadcast:</b>\n\n{msg_text}", parse_mode="HTML")
-                sent += 1
-                await asyncio.sleep(0.05)
-            except: pass
-    await msg.edit_text(f"✅ Broadcast sent to {sent} users.")
-
-async def broadcast_groups_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if str(update.effective_user.id).strip() != ADMIN_ID: return
-    if not context.args: return await update.message.reply_text("Usage: <code>/broadcast_groups &lt;message&gt;</code>", parse_mode="HTML")
-    msg_text = " ".join(context.args)
-    groups = await pg_fetch_all("groups")
-    sent = 0
-    msg = await update.message.reply_text("⏳ Broadcasting to groups...")
-    for g in groups:
-        d = g if 'chat_id' in g else g.get('data', {})
-        cid = d.get("chat_id")
-        if cid and str(cid) != "0" and d.get("is_active"):
-            try:
-                await context.bot.send_message(chat_id=cid, text=f"📢 <b>Admin Broadcast:</b>\n\n{msg_text}", parse_mode="HTML")
-                sent += 1
-                await asyncio.sleep(0.05)
-            except: pass
-    await msg.edit_text(f"✅ Broadcast sent to {sent} groups.")
 
 async def groups_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_user.id).strip() != ADMIN_ID: return
@@ -370,10 +404,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "👑 <b>Admin Panel</b>\n\n"
                 "<b>Available Commands:</b>\n"
                 "/start - Show this panel\n"
+                "/mystats - Your Global Stats\n"
                 "/members - List all users\n"
                 "/groups - List all groups\n"
-                "/broadcast &lt;msg&gt; - Message all users\n"
-                "/broadcast_groups &lt;msg&gt; - Message all groups\n"
+                "/broadcast - Message all users\n"
+                "/broadcast_groups - Message all groups\n"
                 "/test - Test FreeModel API\n"
             )
             await update.message.reply_text(admin_text, parse_mode="HTML")
@@ -387,6 +422,17 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg = await update.message.reply_text("Hey! I'll send short quizzes every 30 minutes.\nUse /stats and /leaderboard.")
         asyncio.create_task(delete_later(context.bot, update.effective_chat.id, msg.message_id, 30))
         schedule_group(update.effective_chat.id, update.effective_chat.title or "Group")
+
+async def mystats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    stats = await get_global_stats(user.id)
+    if stats and int(stats['total']) > 0:
+        acc = round(stats['correct'] * 100.0 / stats['total'], 1)
+        rank = await get_global_rank(user.id)
+        text = f"🎯 Your Global Stats\n\n👤 Name: {user.first_name}\n✅ Correct: {stats['correct']}\n❌ Wrong: {stats['wrong']}\n🎮 Attempts: {stats['total']}\n📊 Accuracy: {acc}%\n🏆 Global Rank: {format_rank(rank)}"
+    else:
+        text = f"🎯 Your Global Stats\n\n👤 Name: {user.first_name}\nNo quizzes answered yet. Join a group and answer a quiz! 🚀"
+    await update.message.reply_text(text)
 
 async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type == "private": return await update.message.reply_text("Use /stats inside a group where I am added.")
@@ -457,14 +503,28 @@ async def main():
     
     application = Application.builder().token(BOT_TOKEN).build()
     
+    # Admin Broadcast Conversation Handler
+    conv_handler = ConversationHandler(
+        entry_points=[
+            CommandHandler("broadcast", broadcast_start),
+            CommandHandler("broadcast_groups", broadcast_groups_start)
+        ],
+        states={
+            BROADCAST_MSG: [MessageHandler(filters.ALL & ~filters.COMMAND, receive_broadcast_msg)]
+        },
+        fallbacks=[CommandHandler("cancel", cancel_broadcast)]
+    )
+
+    application.add_handler(conv_handler)
+    application.add_handler(CallbackQueryHandler(handle_broadcast_signature, pattern="^bcast_sig_"))
+    
     application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("mystats", mystats_cmd))
     application.add_handler(CommandHandler("test", test_cmd))
     application.add_handler(CommandHandler("groups", groups_cmd))
     application.add_handler(CommandHandler("stats", stats_cmd))
     application.add_handler(CommandHandler("leaderboard", leaderboard_cmd))
     application.add_handler(CommandHandler("members", members_cmd))
-    application.add_handler(CommandHandler("broadcast", broadcast_cmd))
-    application.add_handler(CommandHandler("broadcast_groups", broadcast_groups_cmd))
     application.add_handler(CallbackQueryHandler(my_stats_callback, pattern="^my_stats$"))
     application.add_handler(PollAnswerHandler(handle_poll_answer))
     application.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, group_add))

@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 # --- ENVIRONMENT VARIABLES ---
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 FREEMODEL_API_KEY = os.getenv("FREEMODEL_API_KEY")
-RELAYPG_BASE_URL = os.getenv("RELAYPG_BASE_URL") # https://relaypostgresql-134028071500.europe-west1.run.app/api/v1/external
+RELAYPG_BASE_URL = os.getenv("RELAYPG_BASE_URL") 
 RELAYPG_TOKEN = os.getenv("RELAYPG_TOKEN")
 
 FREEMODEL_URL = "https://freemodel.in/v1/chat/completions"
@@ -37,28 +37,27 @@ main_loop = None
 
 # -------------------- RelayPG Database Helpers --------------------
 async def pg_fetch_all(collection):
-    """Fetch up to 1000 records from a RelayPG collection."""
     url = f"{RELAYPG_BASE_URL}/collections/{collection}/records?limit=1000"
     headers = {"Authorization": f"Bearer {RELAYPG_TOKEN}"}
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(url, headers=headers, timeout=10) as resp:
+                if resp.status == 404:
+                    return [] 
                 if resp.status != 200:
-                    logger.error(f"RelayPG error {resp.status} on {collection}: {await resp.text()}")
                     return []
                 data = await resp.json()
                 return data.get("records", [])
-    except Exception as e:
-        logger.error(f"RelayPG fetch exception on {collection}: {e}")
+    except Exception:
         return []
 
 async def pg_create(collection, data):
-    """Auto-creates the table if it doesn't exist, and inserts the record."""
     url = f"{RELAYPG_BASE_URL}/collections/{collection}/records"
     headers = {"Authorization": f"Bearer {RELAYPG_TOKEN}", "Content-Type": "application/json"}
     async with aiohttp.ClientSession() as session:
-        # Sending flat JSON so RelayPG can detect columns
         async with session.post(url, headers=headers, json=data) as resp:
+            if resp.status == 404:
+                return None 
             res_data = await resp.json()
             return res_data.get("id") or res_data.get("record", {}).get("id")
 
@@ -76,8 +75,8 @@ async def add_group(chat_id, chat_title):
         rec_id = existing.get("id")
         await pg_update("groups", rec_id, {"chat_id": chat_id, "chat_title": chat_title, "is_active": True})
     else:
-        # This first call will auto-create the "groups" table in RelayPG!
-        await pg_create("groups", {"chat_id": chat_id, "chat_title": chat_title, "is_active": True})
+        # Set last_quiz_at to 0 to force an instant quiz on first add
+        await pg_create("groups", {"chat_id": chat_id, "chat_title": chat_title, "is_active": True, "last_quiz_at": 0})
 
 async def remove_group(chat_id):
     groups = await pg_fetch_all("groups")
@@ -334,6 +333,27 @@ async def send_quiz(chat_id, title, bot):
 async def quiz_loop(chat_id, chat_title):
     next_quiz = None
     while True:
+        # Check DB to see when the last quiz was sent
+        groups = await pg_fetch_all("groups")
+        group = next((g for g in groups if str(g.get("chat_id", g.get("data", {}).get("chat_id"))) == str(chat_id)), None)
+        
+        last_quiz_at = 0
+        group_record_id = None
+        if group:
+            group_record_id = group.get("id")
+            d = group if 'chat_id' in group else group.get("data", {})
+            last_quiz_at = d.get("last_quiz_at") or 0
+
+        now = int(time.time())
+        elapsed = now - last_quiz_at
+        
+        # If less than 30 mins passed AND a quiz was already sent, wait the remaining time
+        if elapsed < 1800 and last_quiz_at > 0:
+            wait_time = 1800 - elapsed
+            logger.info(f"Waiting {wait_time}s before next quiz for {chat_id}")
+            await asyncio.sleep(wait_time)
+
+        # Send quiz
         try:
             if next_quiz:
                 sent = await application.bot.send_poll(chat_id=chat_id, question=next_quiz['question'], options=next_quiz['options'], type=Poll.QUIZ, correct_option_id=next_quiz['correct_index'], is_anonymous=False, explanation=f"Correct: {next_quiz['correct_letter']} - {next_quiz['options'][next_quiz['correct_index']]}", open_period=1800)
@@ -342,12 +362,17 @@ async def quiz_loop(chat_id, chat_title):
                 next_quiz = None
             else:
                 await send_quiz(chat_id, chat_title, application.bot)
+            
+            # Update the timestamp in the database so the timer is accurate
+            if group_record_id:
+                await pg_update("groups", group_record_id, {"last_quiz_at": int(time.time())})
+                
         except Exception as e:
             logger.error(f"Failed to send quiz to {chat_id}: {e}")
             await asyncio.sleep(60)
             continue
 
-        await asyncio.sleep(1800)
+        # Pre-generate next quiz while waiting 30 minutes
         try:
             next_quiz = await generate_quiz()
         except Exception as e:

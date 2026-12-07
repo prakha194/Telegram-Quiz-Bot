@@ -89,6 +89,7 @@ async def add_group(chat_id, chat_title):
         await pg_update("groups", existing.get("id"), {"chat_id": chat_id, "chat_title": chat_title, "is_active": True})
     else: 
         await pg_create("groups", {"chat_id": chat_id, "chat_title": chat_title, "is_active": True, "last_quiz_at": 0})
+        logger.info(f"✅ Group {chat_title} ({chat_id}) successfully saved to database.")
 
 async def remove_group(chat_id):
     groups = await pg_fetch_all("groups")
@@ -311,7 +312,6 @@ async def receive_broadcast_msg(update: Update, context: ContextTypes.DEFAULT_TY
     msg = update.message
     context.user_data['broadcast_msg'] = msg
     
-    # Check if it's a forwarded message
     is_forwarded = getattr(msg, 'forward_origin', None) is not None or getattr(msg, 'forward_from', None) is not None or getattr(msg, 'forward_from_chat', None) is not None
     
     if is_forwarded:
@@ -322,7 +322,6 @@ async def receive_broadcast_msg(update: Update, context: ContextTypes.DEFAULT_TY
         await msg.reply_text("You forwarded a message. Do you want to add the '📢 Admin Broadcast:' signature?", reply_markup=InlineKeyboardMarkup(kb))
         return ConversationHandler.END
     else:
-        # Typed message -> send directly without signature
         await execute_broadcast(msg, context, has_sig=False)
         return ConversationHandler.END
 
@@ -419,9 +418,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             kb = [[InlineKeyboardButton("Add me to a group", url=f"https://t.me/{context.bot.username}?startgroup=true")], [InlineKeyboardButton("My Global Stats", callback_data="my_stats")]]
             await update.message.reply_text("Hey! I'm Albert. I send short quizzes in groups.\n\nClick below to add me or check your stats.", reply_markup=InlineKeyboardMarkup(kb))
     else:
+        # --- FIX: FORCE SAVE GROUP WHEN /start IS USED IN GROUP ---
+        cid, title = update.effective_chat.id, update.effective_chat.title or "Group"
+        await add_group(cid, title)
+        
         msg = await update.message.reply_text("Hey! I'll send short quizzes every 30 minutes.\nUse /stats and /leaderboard.")
-        asyncio.create_task(delete_later(context.bot, update.effective_chat.id, msg.message_id, 30))
-        schedule_group(update.effective_chat.id, update.effective_chat.title or "Group")
+        asyncio.create_task(delete_later(context.bot, cid, msg.message_id, 30))
+        schedule_group(cid, title)
 
 async def mystats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -503,7 +506,6 @@ async def main():
     
     application = Application.builder().token(BOT_TOKEN).build()
     
-    # Admin Broadcast Conversation Handler
     conv_handler = ConversationHandler(
         entry_points=[
             CommandHandler("broadcast", broadcast_start),

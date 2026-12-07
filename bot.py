@@ -4,6 +4,7 @@ import asyncio
 import random
 import threading
 import time
+from datetime import datetime
 from flask import Flask, request, jsonify
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, Poll
 from telegram.ext import (
@@ -25,6 +26,9 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 FREEMODEL_API_KEY = os.getenv("FREEMODEL_API_KEY")
 RELAYPG_BASE_URL = os.getenv("RELAYPG_BASE_URL") or os.getenv("PG_BRIDGE_BASE_URL")
 RELAYPG_TOKEN = os.getenv("RELAYPG_TOKEN") or os.getenv("PG_BRIDGE_TOKEN")
+
+# --- ADMIN ID (ADD THIS IN RENDER!) ---
+ADMIN_ID = os.getenv("ADMIN_ID") 
 
 FREEMODEL_URL = "https://freemodel.in/v1/chat/completions"
 FREEMODEL_MODEL = "deepseek-v4.1-flash-1017"
@@ -71,14 +75,14 @@ async def pg_update(collection, record_id, data):
 
 # -------------------- Database Logic --------------------
 async def log_user(user_id, username, first_name):
-    """Logs users who start the bot in private chat."""
     users = await pg_fetch_all("users")
     existing = next((u for u in users if str(u.get("user_id", u.get("data", {}).get("user_id"))) == str(user_id)), None)
     if not existing:
         await pg_create("users", {
             "user_id": user_id, 
             "username": username or "", 
-            "first_name": first_name or ""
+            "first_name": first_name or "",
+            "join_date": datetime.now().isoformat()
         })
         logger.info(f"Logged new user: {user_id} ({first_name})")
 
@@ -231,11 +235,6 @@ def format_rank(rank): return {1: "🥇", 2: "🥈", 3: "🥉"}.get(rank, f"#{ra
 
 # -------------------- Quiz Sender --------------------
 async def send_quiz(chat_id, title, bot):
-    if chat_id in active_polls:
-        try: await bot.delete_message(chat_id, active_polls[chat_id]['msg_id'])
-        except: pass
-        del active_polls[chat_id]
-
     quiz = await generate_quiz()
     sent = await bot.send_poll(chat_id=chat_id, question=quiz['question'], options=quiz['options'], type=Poll.QUIZ, correct_option_id=quiz['correct_index'], is_anonymous=False, explanation=f"Correct: {quiz['correct_letter']} - {quiz['options'][quiz['correct_index']]}", open_period=1800)
     qid = await save_quiz(chat_id, quiz['question'], quiz['correct_letter'], quiz['options'])
@@ -248,7 +247,6 @@ async def quiz_loop(chat_id, chat_title):
         group = next((g for g in groups if str(g.get("chat_id", g.get("data", {}).get("chat_id"))) == str(chat_id)), None)
         last_quiz_at, group_record_id = (0, None) if not group else (group.get("last_quiz_at", group.get("data", {}).get("last_quiz_at", 0)), group.get("id"))
         
-        # Check if a quiz needs to be sent immediately (0 = never sent)
         elapsed = int(time.time()) - last_quiz_at
         if elapsed < 1800 and last_quiz_at > 0:
             wait_time = 1800 - elapsed
@@ -256,6 +254,12 @@ async def quiz_loop(chat_id, chat_title):
             await asyncio.sleep(wait_time)
         else:
             logger.info(f"Sending immediate quiz to {chat_id} (no previous quiz or 30m passed)")
+
+        # Delete the OLD poll before sending the NEW one
+        if chat_id in active_polls and 'msg_id' in active_polls[chat_id]:
+            try: await application.bot.delete_message(chat_id, active_polls[chat_id]['msg_id'])
+            except: pass
+            del active_polls[chat_id]
 
         try:
             if next_quiz:
@@ -278,11 +282,6 @@ async def quiz_loop(chat_id, chat_title):
         # Pre-generate next quiz while waiting
         try: next_quiz = await generate_quiz()
         except Exception: next_quiz = None
-        
-        if chat_id in active_polls:
-            try: await application.bot.delete_message(chat_id, active_polls[chat_id]['msg_id'])
-            except: pass
-            del active_polls[chat_id]
 
 def schedule_group(chat_id, chat_title):
     if chat_id in group_tasks and not group_tasks[chat_id].done(): return
@@ -304,8 +303,62 @@ async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE)
             await update_score(pa.user.id, cid, pa.user.username or pa.user.first_name, pa.user.first_name, (len(pa.option_ids) == 1 and pa.option_ids[0] == data['correct']))
             break
 
-# -------------------- Command Handlers --------------------
+# -------------------- ADMIN COMMANDS --------------------
+async def members_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if str(update.effective_user.id) != ADMIN_ID: return
+    users = await pg_fetch_all("users")
+    if not users: return await update.message.reply_text("No users yet.")
+    
+    text = f"👥 <b>Total Users: {len(users)}</b>\n\n"
+    for i, u in enumerate(users[:30]): # Show up to 30 users
+        d = u if 'user_id' in u else u.get('data', {})
+        if str(d.get('user_id')) == "0": continue
+        text += f"{i+1}. {d.get('first_name')} (@{d.get('username')}) - <code>{d.get('user_id')}</code>\n"
+        
+    if len(users) > 30: text += "\n<i>...and more.</i>"
+    await update.message.reply_text(text, parse_mode="HTML")
+
+async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if str(update.effective_user.id) != ADMIN_ID: return
+    if not context.args: return await update.message.reply_text("Usage: <code>/broadcast &lt;message&gt;</code>", parse_mode="HTML")
+    
+    msg_text = " ".join(context.args)
+    users = await pg_fetch_all("users")
+    sent = 0
+    msg = await update.message.reply_text("⏳ Broadcasting to users...")
+    for u in users:
+        d = u if 'user_id' in u else u.get('data', {})
+        uid = d.get("user_id")
+        if uid and str(uid) != "0":
+            try:
+                await context.bot.send_message(chat_id=uid, text=f"📢 <b>Admin Broadcast:</b>\n\n{msg_text}", parse_mode="HTML")
+                sent += 1
+                await asyncio.sleep(0.05) # Prevent hitting rate limits
+            except: pass
+    await msg.edit_text(f"✅ Broadcast sent to {sent} users.")
+
+async def broadcast_groups_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if str(update.effective_user.id) != ADMIN_ID: return
+    if not context.args: return await update.message.reply_text("Usage: <code>/broadcast_groups &lt;message&gt;</code>", parse_mode="HTML")
+    
+    msg_text = " ".join(context.args)
+    groups = await pg_fetch_all("groups")
+    sent = 0
+    msg = await update.message.reply_text("⏳ Broadcasting to groups...")
+    for g in groups:
+        d = g if 'chat_id' in g else g.get('data', {})
+        cid = d.get("chat_id")
+        if cid and str(cid) != "0" and d.get("is_active"):
+            try:
+                await context.bot.send_message(chat_id=cid, text=f"📢 <b>Admin Broadcast:</b>\n\n{msg_text}", parse_mode="HTML")
+                sent += 1
+                await asyncio.sleep(0.05)
+            except: pass
+    await msg.edit_text(f"✅ Broadcast sent to {sent} groups.")
+
+# -------------------- General Commands --------------------
 async def groups_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if str(update.effective_user.id) != ADMIN_ID: return
     groups = await pg_fetch_all("groups")
     if not groups: return await update.message.reply_text("No groups in database yet.")
     lines = ["📋 <b>Groups in database</b>\n"]
@@ -315,41 +368,26 @@ async def groups_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append(f"{'✅' if d.get('is_active') else '❌'} <code>{d.get('chat_id')}</code> — {d.get('chat_title') or 'Untitled'}")
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
-async def groupinfo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args: return await update.message.reply_text("Usage: <code>/groupinfo &lt;chat_id or name&gt;</code>", parse_mode="HTML")
-    await _show_group_info(update.effective_message, context.bot, " ".join(context.args), edit=False)
-
-async def groupinfo_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    await _show_group_info(query.message, context.bot, query.data.split(":", 1)[1], edit=True)
-
-async def _show_group_info(message, bot, query, edit=False):
-    groups = await pg_fetch_all("groups")
-    row = next((g for g in groups if query.lower() in str(g.get("chat_title", g.get("data", {}).get("chat_title", ""))).lower() or str(g.get("chat_id", g.get("data", {}).get("chat_id"))) == str(query)), None)
-    if not row: return await (message.edit_text(f"❌ No group found matching: <code>{query}</code>", parse_mode="HTML") if edit else message.reply_text(f"❌ No group found matching: <code>{query}</code>", parse_mode="HTML"))
-    d = row if 'chat_id' in row else row.get('data', {})
-    lines = [f"📌 <b>{d.get('chat_title') or 'Untitled'}</b>", f"ID: <code>{d.get('chat_id')}</code>", f"Active: {'✅' if d.get('is_active') else '❌'}"]
-    try:
-        chat = await bot.get_chat(d.get('chat_id'))
-        lines.append(f"\nType: {chat.type}")
-        if chat.username: lines.append(f"Username: @{chat.username}")
-        try: lines.append(f"Members: {await bot.get_chat_member_count(d.get('chat_id'))}")
-        except: pass
-    except Exception as e:
-        lines.append(f"\n⚠️ Cannot reach chat: <code>{e}</code>")
-        return await (message.edit_text("\n".join(lines), parse_mode="HTML") if edit else message.reply_text("\n".join(lines), parse_mode="HTML"))
-    await (message.edit_text("\n".join(lines), parse_mode="HTML") if edit else message.reply_text("\n".join(lines), parse_mode="HTML"))
-
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type == "private":
-        # Log the user who started the bot privately
         await log_user(update.effective_user.id, update.effective_user.username, update.effective_user.first_name)
         
-        kb = [[InlineKeyboardButton("Add me to a group", url=f"https://t.me/{context.bot.username}?startgroup=true")], [InlineKeyboardButton("My Global Stats", callback_data="my_stats")]]
-        await update.message.reply_text("Hey! I'm Albert. I send short quizzes in groups.\n\nClick below to add me or check your stats.", reply_markup=InlineKeyboardMarkup(kb))
+        if str(update.effective_user.id) == ADMIN_ID:
+            admin_text = (
+                "👑 <b>Admin Panel</b>\n\n"
+                "<b>Available Commands:</b>\n"
+                "/start - Show this panel\n"
+                "/members - List all users\n"
+                "/groups - List all groups\n"
+                "/broadcast &lt;msg&gt; - Message all users\n"
+                "/broadcast_groups &lt;msg&gt; - Message all groups\n"
+                "/test - Test FreeModel API\n"
+            )
+            await update.message.reply_text(admin_text, parse_mode="HTML")
+        else:
+            kb = [[InlineKeyboardButton("Add me to a group", url=f"https://t.me/{context.bot.username}?startgroup=true")], [InlineKeyboardButton("My Global Stats", callback_data="my_stats")]]
+            await update.message.reply_text("Hey! I'm Albert. I send short quizzes in groups.\n\nClick below to add me or check your stats.", reply_markup=InlineKeyboardMarkup(kb))
     else:
-        # If someone uses /start in a group, check if a quiz needs to be sent immediately
         msg = await update.message.reply_text("Hey! I'll send short quizzes every 30 minutes.\nUse /stats and /leaderboard.")
         asyncio.create_task(delete_later(context.bot, update.effective_chat.id, msg.message_id, 30))
         schedule_group(update.effective_chat.id, update.effective_chat.title or "Group")
@@ -396,7 +434,7 @@ async def group_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await add_group(cid, title)
             msg = await update.message.reply_text("I'm Albert! I'll send short quizzes every 30 minutes.\nUse /stats and /leaderboard.")
             asyncio.create_task(delete_later(context.bot, cid, msg.message_id, 30))
-            schedule_group(cid, title) # This triggers the immediate quiz check
+            schedule_group(cid, title)
             break
 
 async def group_leave(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -426,11 +464,12 @@ async def main():
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("test", test_cmd))
     application.add_handler(CommandHandler("groups", groups_cmd))
-    application.add_handler(CommandHandler("groupinfo", groupinfo_cmd))
     application.add_handler(CommandHandler("stats", stats_cmd))
     application.add_handler(CommandHandler("leaderboard", leaderboard_cmd))
+    application.add_handler(CommandHandler("members", members_cmd))
+    application.add_handler(CommandHandler("broadcast", broadcast_cmd))
+    application.add_handler(CommandHandler("broadcast_groups", broadcast_groups_cmd))
     application.add_handler(CallbackQueryHandler(my_stats_callback, pattern="^my_stats$"))
-    application.add_handler(CallbackQueryHandler(groupinfo_callback, pattern="^ginfo:"))
     application.add_handler(PollAnswerHandler(handle_poll_answer))
     application.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, group_add))
     application.add_handler(MessageHandler(filters.StatusUpdate.LEFT_CHAT_MEMBER, group_leave))
@@ -438,7 +477,6 @@ async def main():
     await application.initialize()
     await application.start()
 
-    # Restore active groups on startup. If last_quiz_at is 0, it sends immediately!
     groups = await get_active_groups()
     for g in groups:
         if g and g.get('chat_id'):

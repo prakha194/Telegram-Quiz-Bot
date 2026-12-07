@@ -20,11 +20,13 @@ import aiohttp
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# --- ENVIRONMENT VARIABLES ---
+# --- ENVIRONMENT VARIABLES (Accepting both names) ---
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 FREEMODEL_API_KEY = os.getenv("FREEMODEL_API_KEY")
-RELAYPG_BASE_URL = os.getenv("RELAYPG_BASE_URL") 
-RELAYPG_TOKEN = os.getenv("RELAYPG_TOKEN")
+
+# Checks for RELAYPG_... first, falls back to PG_BRIDGE_...
+RELAYPG_BASE_URL = os.getenv("RELAYPG_BASE_URL") or os.getenv("PG_BRIDGE_BASE_URL")
+RELAYPG_TOKEN = os.getenv("RELAYPG_TOKEN") or os.getenv("PG_BRIDGE_TOKEN")
 
 FREEMODEL_URL = "https://freemodel.in/v1/chat/completions"
 FREEMODEL_MODEL = "deepseek-v4.1-flash-1017"
@@ -52,13 +54,16 @@ async def pg_fetch_all(collection):
         return []
 
 async def pg_create(collection, data):
+    """Exact logic from the RelayPG docs to trigger auto-creation."""
     url = f"{RELAYPG_BASE_URL}/collections/{collection}/records"
     headers = {"Authorization": f"Bearer {RELAYPG_TOKEN}", "Content-Type": "application/json"}
     async with aiohttp.ClientSession() as session:
-        async with session.post(url, headers=headers, json=data) as resp:
-            if resp.status != 200 and resp.status != 201:
+        # Sending `json=data` exactly like the docs
+        async with session.post(url, headers=headers, json=data, timeout=15) as resp:
+            if resp.status not in (200, 201):
                 text = await resp.text()
-                logger.error(f"Failed to create record in {collection}: {resp.status} - {text}")
+                logger.error(f"RelayPG creation failed for {collection}: {resp.status} - {text}")
+                return None
             res_data = await resp.json()
             return res_data.get("id") or res_data.get("record", {}).get("id")
 
@@ -68,25 +73,32 @@ async def pg_update(collection, record_id, data):
     async with aiohttp.ClientSession() as session:
         await session.patch(url, headers=headers, json=data)
 
-# -------------------- AUTO-CREATE DATABASE --------------------
+# -------------------- AUTO-CREATE DATABASE (From Docs) --------------------
 async def init_db():
     """Pings RelayPG with dummy data to force automatic table creation."""
-    logger.info("Forcing RelayPG to auto-create tables...")
-    dummy_data = [
+    logger.info("Attempting to auto-create tables via RelayPG API...")
+    
+    # We send a single dummy record to each table. RelayPG will create them instantly.
+    tables_to_create = [
         ("groups", {"chat_id": 0, "chat_title": "Dummy", "is_active": False, "last_quiz_at": 0}),
         ("quiz_history", {"chat_id": 0, "question": "Dummy", "correct_answer": "A", "options": ["A", "B", "C", "D"]}),
         ("user_scores", {"user_id": 0, "chat_id": 0, "username": "dummy", "first_name": "dummy", "correct_answers": 0, "wrong_answers": 0, "total_attempts": 0}),
         ("quiz_answers", {"chat_id": 0, "quiz_id": 0, "user_id": 0})
     ]
     
-    for table, data in dummy_data:
-        await pg_create(table, data)
-        logger.info(f"Sent auto-create ping for table: {table}")
-    logger.info("Database initialization complete!")
+    for table, data in tables_to_create:
+        res = await pg_create(table, data)
+        if res:
+            logger.info(f"✅ Auto-created table: {table}")
+        else:
+            logger.error(f"❌ Failed to auto-create table: {table}")
+            
+    logger.info("Database initialization check complete!")
 
 # -------------------- Database Logic --------------------
 async def add_group(chat_id, chat_title):
     groups = await pg_fetch_all("groups")
+    # Filter out the dummy record if it exists
     existing = next((g for g in groups if str(g.get("chat_id")) == str(chat_id) or str(g.get("data", {}).get("chat_id")) == str(chat_id)), None)
     if existing:
         rec_id = existing.get("id")
@@ -102,7 +114,8 @@ async def remove_group(chat_id):
 
 async def get_active_groups():
     groups = await pg_fetch_all("groups")
-    return [g if 'chat_id' in g else g.get("data") for g in groups if (g.get("is_active") or g.get("data", {}).get("is_active")) is True]
+    # Ignore dummy records (chat_id = 0) and only fetch active groups
+    return [g if 'chat_id' in g else g.get("data") for g in groups if (g.get("is_active") or g.get("data", {}).get("is_active")) is True and str(g.get("chat_id", g.get("data", {}).get("chat_id"))) != "0"]
 
 async def save_quiz(chat_id, question, correct, options):
     data = {"chat_id": chat_id, "question": question, "correct_answer": correct, "options": options}
@@ -138,7 +151,6 @@ async def update_score(user_id, chat_id, username, first_name, is_correct):
             "correct_answers": 1 if is_correct else 0, "wrong_answers": 0 if is_correct else 1, "total_attempts": 1
         })
 
-# --- [Keep the rest of the DB logic functions (get_global_stats, get_top_members, etc.) exactly the same as before] ---
 async def get_global_stats(user_id):
     scores = await pg_fetch_all("user_scores")
     user_scores = [s if 'user_id' in s else s.get("data", {}) for s in scores if str(s.get("user_id", s.get("data", {}).get("user_id"))) == str(user_id)]
@@ -150,7 +162,7 @@ async def get_global_rank(user_id):
     for s in scores:
         d = s if 'user_id' in s else s.get("data", {})
         uid = str(d.get("user_id"))
-        if uid: user_totals[uid] = user_totals.get(uid, 0) + d.get("correct_answers", 0)
+        if uid and uid != "0": user_totals[uid] = user_totals.get(uid, 0) + d.get("correct_answers", 0)
     user_correct = user_totals.get(str(user_id), 0)
     return sum(1 for total in user_totals.values() if total > user_correct) + 1
 
@@ -166,7 +178,7 @@ async def get_group_global_rank(chat_id):
     for s in scores:
         d = s if 'chat_id' in s else s.get("data", {})
         cid = str(d.get("chat_id"))
-        if cid: group_totals[cid] = group_totals.get(cid, 0) + d.get("correct_answers", 0)
+        if cid and cid != "0": group_totals[cid] = group_totals.get(cid, 0) + d.get("correct_answers", 0)
     sorted_groups = sorted(group_totals.items(), key=lambda x: x[1], reverse=True)
     for i, (cid, _) in enumerate(sorted_groups, 1):
         if cid == str(chat_id): return i
@@ -229,13 +241,14 @@ async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         await msg.edit_text(f"❌ FreeModel EXCEPTION\n\nError: {e}")
 
-# --- [Keep all other command handlers and logic exactly the same] ---
+# -------------------- Command Handlers --------------------
 async def groups_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     groups = await pg_fetch_all("groups")
     if not groups: return await update.message.reply_text("No groups in database yet.")
     lines = ["📋 <b>Groups in database</b>\n"]
     for g in groups:
         d = g if 'chat_id' in g else g.get('data', {})
+        if str(d.get('chat_id')) == "0": continue
         lines.append(f"{'✅' if d.get('is_active') else '❌'} <code>{d.get('chat_id')}</code> — {d.get('chat_title') or 'Untitled'}")
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
@@ -416,7 +429,7 @@ async def main():
     global application, main_loop
     main_loop = asyncio.get_running_loop()
     
-    # 1. Force database auto-creation FIRST
+    # 1. Force database auto-creation FIRST (Using docs exactly)
     await init_db()
     
     # 2. Start the bot

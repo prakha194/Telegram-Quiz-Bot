@@ -58,6 +58,7 @@ QQ_QUESTION = 5
 QQ_OPTIONS = 6
 QQ_ANSWER = 7
 QQ_FORWARD = 8
+QQ_MODE = 9
 
 # --- Settings ---
 PAGE_SIZE = 10               # rows per page in /members and /groups
@@ -80,7 +81,10 @@ bg_tasks = set()
 # --- Duplicate guard + queue quiz state ---
 recent_quizzes = {}             # (chat_id, normalized question) -> (timestamp, question)
 quiz_library = {}               # normalized question -> full quiz, re-usable from history
+group_link_cache = {}           # chat_id -> t.me link (so /groups does not call Telegram every time)
 queue_lock = None               # asyncio.Lock, created in main()
+
+CONNECT_LINE = "Connect me: Settings → Account → Business / Automation, then add @Albert_QuizerBot."
 
 SECRETARY_HELP = (
     "🗂 <b>Secretary Commands</b>\n"
@@ -376,7 +380,7 @@ def cleanup_command(bot, update, reply_msg, delay=30):
     if not chat or chat.type == "private" or reply_msg is None: return
     ids = [reply_msg.message_id]
     if update.effective_message: ids.append(update.effective_message.message_id)
-    asyncio.create_task(delete_many_later(bot, chat.id, ids, delay))
+    spawn(_safe(delete_many_later(bot, chat.id, ids, delay)))
 
 def format_rank(rank): return {1: "🥇", 2: "🥈", 3: "🥉"}.get(rank, f"#{rank}")
 
@@ -420,8 +424,9 @@ async def claim_queued_quiz(chat_id):
         await pg_update("queue_quizzes", rid, {"sent_to": json.dumps(sent_to)})
         try: options = json.loads(d.get("options") or "[]")
         except Exception: options = []
-        return {"rid": rid, "qid": d.get("qid"), "question": d.get("question"), "options": options,
-                "correct_index": int(d.get("correct_index", 0)), "forward": d.get("forward") is True}
+        any_answer = d.get("any_answer") is True
+        return {"rid": rid, "qid": d.get("qid"), "question": d.get("question"), "options": options, "any": any_answer,
+                "correct_index": None if any_answer else int(d.get("correct_index", 0)), "forward": d.get("forward") is True}
 
 async def unclaim_queued_quiz(rid, chat_id):
     async with queue_lock:
@@ -436,6 +441,14 @@ async def unclaim_queued_quiz(rid, chat_id):
             await pg_update("queue_quizzes", rid, {"sent_to": json.dumps(sent_to)})
 
 async def send_queued_quiz(chat_id, title, bot, item):
+    if item.get('any'):
+        # No fixed right answer: a normal (non-quiz) poll, users simply pick whatever they like
+        sent = await bot.send_poll(chat_id=chat_id, question=item['question'], options=item['options'], type=Poll.REGULAR, is_anonymous=False, allows_multiple_answers=False, open_period=1800)
+        qid = await save_quiz(chat_id, item['question'], "", item['options'], sent.poll.id, {"chat_title": title, "queue_id": item['qid'], "forward": item['forward'], "any_answer": True})
+        register_quiz(chat_id, item['question'])
+        active_polls[chat_id] = {'msg_id': sent.message_id, 'poll_id': str(sent.poll.id), 'quiz_id': qid, 'correct': None, 'any': True,
+                                 'fwd': item['forward'], 'question': item['question'], 'options': item['options'], 'title': title}
+        return
     letter = chr(65 + item['correct_index'])
     sent = await bot.send_poll(chat_id=chat_id, question=item['question'], options=item['options'], type=Poll.QUIZ, correct_option_id=item['correct_index'], is_anonymous=False, explanation=f"Correct: {letter} - {item['options'][item['correct_index']]}"[:200], open_period=1800)
     qid = await save_quiz(chat_id, item['question'], letter, item['options'], sent.poll.id, {"chat_title": title, "queue_id": item['qid'], "forward": item['forward']})
@@ -456,10 +469,10 @@ async def forward_answer_to_admin(bot, chat_id, title, question, options, correc
             "📨 <b>Queue Quiz Answer</b>\n\n"
             f"👥 Group: <b>{html.escape(title or 'Group')}</b> (<code>{chat_id}</code>)\n"
             f"❓ Question: {html.escape(question or '')}\n"
-            f"✅ Right answer: {opt(correct_idx)}\n\n"
+            f"✅ Right answer: {opt(correct_idx) if correct_idx is not None else 'none — any answer accepted'}\n\n"
             f"🙋 User: {html.escape(u.first_name or 'Unknown')} ({uname})\n"
             f"🆔 ID: <code>{u.id}</code>\n"
-            f"🗳 Their answer: {opt(chosen)} — {'✅ Correct' if is_correct else '❌ Wrong'}"
+            f"🗳 Their answer: {opt(chosen)}" + ("" if correct_idx is None else f" — {'✅ Correct' if is_correct else '❌ Wrong'}")
         )
         await bot.send_message(int(ADMIN_ID), text, parse_mode="HTML")
     except Exception as e:
@@ -472,16 +485,21 @@ async def quiz_loop(chat_id, chat_title):
             groups = await pg_fetch_all("groups")
             group = next((g for g in groups if str(g.get("chat_id", g.get("data", {}).get("chat_id"))) == str(chat_id)), None)
             last_quiz_at, group_record_id = (0, None) if not group else (group.get("last_quiz_at", group.get("data", {}).get("last_quiz_at", 0)), group.get("id"))
+            stored_msg_id = None if not group else group.get("last_msg_id", group.get("data", {}).get("last_msg_id"))
             
             elapsed = int(time.time()) - last_quiz_at
             if elapsed < 1800 and last_quiz_at > 0:
                 wait_time = 1800 - elapsed
                 await asyncio.sleep(wait_time)
             
-            if chat_id in active_polls and 'msg_id' in active_polls[chat_id]:
-                try: await application.bot.delete_message(chat_id, active_polls[chat_id]['msg_id'])
-                except: pass
-                del active_polls[chat_id]
+            # Delete the previous quiz: from memory, and from the DB copy (survives restarts)
+            prev_ids = []
+            if chat_id in active_polls and 'msg_id' in active_polls[chat_id]: prev_ids.append(active_polls[chat_id]['msg_id'])
+            if stored_msg_id and stored_msg_id not in prev_ids: prev_ids.append(stored_msg_id)
+            for mid in prev_ids:
+                try: await application.bot.delete_message(chat_id, mid)
+                except Exception as e: logger.info(f"Could not delete old quiz {mid} in {chat_id}: {e}")
+            active_polls.pop(chat_id, None)
 
             if next_quiz and is_recent_duplicate(chat_id, next_quiz['question']):
                 next_quiz = pick_from_history(chat_id)   # local only; None -> a fresh quiz is generated below
@@ -506,8 +524,11 @@ async def quiz_loop(chat_id, chat_title):
                 next_quiz = None
                 await send_quiz(chat_id, chat_title, application.bot)
             
-            if group_record_id: 
-                await pg_update("groups", group_record_id, {"last_quiz_at": int(time.time())})
+            if group_record_id:
+                upd = {"last_quiz_at": int(time.time())}
+                new_msg = active_polls.get(chat_id, {}).get('msg_id')
+                if new_msg: upd["last_msg_id"] = new_msg
+                await pg_update("groups", group_record_id, upd)
                 
         except Exception as e:
             logger.error(f"Error in quiz loop for {chat_id}: {e}")
@@ -535,6 +556,10 @@ async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE)
         if str(data.get('poll_id')) == str(pa.poll_id):
             if await already_answered(cid, data['quiz_id'], pa.user.id): return
             await mark_answered(cid, data['quiz_id'], pa.user.id)
+            if data.get('any'):   # no right answer: nothing to score, only forward if asked
+                if data.get('fwd'):
+                    await forward_answer_to_admin(context.bot, cid, data.get('title'), data.get('question'), data.get('options'), None, pa, None)
+                return
             is_correct = (len(pa.option_ids) == 1 and pa.option_ids[0] == data['correct'])
             await update_score(pa.user.id, cid, pa.user.username or pa.user.first_name, pa.user.first_name, is_correct)
             if data.get('fwd'):
@@ -548,6 +573,12 @@ async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE)
             cid, qid = d.get("chat_id"), q.get("id")
             if await already_answered(cid, qid, pa.user.id): return
             await mark_answered(cid, qid, pa.user.id)
+            if d.get("any_answer") is True:   # no right answer: nothing to score, only forward if asked
+                if d.get("forward") is True:
+                    try: opts = json.loads(d.get("options") or "[]")
+                    except Exception: opts = []
+                    await forward_answer_to_admin(context.bot, cid, d.get("chat_title"), d.get("question"), opts, None, pa, None)
+                return
             correct_ans = d.get("correct_answer", "A")
             correct_idx = ord(correct_ans) - 65 if correct_ans in "ABCD" else 0
             is_correct = (len(pa.option_ids) == 1 and pa.option_ids[0] == correct_idx)
@@ -674,6 +705,20 @@ async def build_members_page(page):
         text += f"{i}. <b>{name}</b>{uname}\n    <code>{uid}</code>\n    {title}\n\n"
     return text, nav_markup("mem", page, pages)
 
+async def get_group_link(chat_id):
+    """Public group -> t.me/username. Private supergroup -> t.me/c/... (opens for members). Basic groups have no link."""
+    key = str(chat_id)
+    if key in group_link_cache: return group_link_cache[key]
+    url = None
+    try:
+        chat = await application.bot.get_chat(int(chat_id))
+        if getattr(chat, "username", None): url = f"https://t.me/{chat.username}"
+    except Exception:
+        pass
+    if not url and key.startswith("-100"): url = f"https://t.me/c/{key[4:]}/1"
+    group_link_cache[key] = url
+    return url
+
 async def build_groups_page(page):
     groups = await pg_fetch_all("groups")
     rows = []
@@ -690,9 +735,12 @@ async def build_groups_page(page):
 
     text = f"📋 <b>Total Groups: {total}</b> (🟢 {active} active)\n<i>Ranked by global score</i>\n\n"
     start = page * PAGE_SIZE
-    for rank, d in enumerate(rows[start:start + PAGE_SIZE], start + 1):
+    page_rows = rows[start:start + PAGE_SIZE]
+    links = await asyncio.gather(*[get_group_link(d.get('chat_id')) for d in page_rows])
+    for (rank, d), link in zip(enumerate(page_rows, start + 1), links):
         cid = str(d.get('chat_id'))
         title = html.escape(d.get('chat_title') or "Untitled")
+        if link: title = f'<a href="{link}">{title}</a>'
         status = "🟢 Active" if d.get('is_active') is True else "🔴 Inactive"
         text += f"{format_rank(rank)} <b>{title}</b>\n    <code>{cid}</code>\n    🌍 Global Rank: {format_rank(rank)} · ✅ {group_totals.get(cid, 0)} correct · {status}\n\n"
     return text, nav_markup("grp", page, pages)
@@ -739,7 +787,7 @@ def parse_options(text):
 async def queue_quiz_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id) or update.effective_chat.type != "private": return ConversationHandler.END
     context.user_data['qq'] = {}
-    await update.message.reply_text("📝 <b>Queue Quiz</b>\n\n<b>Step 1/4</b> — Send the question (max 300 characters).\n\n/cancel to abort", parse_mode="HTML")
+    await update.message.reply_text("📝 <b>Queue Quiz</b>\n\n<b>Step 1</b> — Send the question (max 300 characters).\n\n/cancel to abort", parse_mode="HTML")
     return QQ_QUESTION
 
 async def queue_quiz_question(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -748,7 +796,7 @@ async def queue_quiz_question(update: Update, context: ContextTypes.DEFAULT_TYPE
         await update.message.reply_text("❌ Send the question as text, up to 300 characters.")
         return QQ_QUESTION
     context.user_data['qq']['question'] = text
-    await update.message.reply_text("<b>Step 2/4</b> — Send the 4 options, one per line:\n\n<code>Option one\nOption two\nOption three\nOption four</code>\n\n(each up to 100 characters)", parse_mode="HTML")
+    await update.message.reply_text("<b>Step 2</b> — Send the 4 options, one per line:\n\n<code>Option one\nOption two\nOption three\nOption four</code>\n\n(each up to 100 characters)", parse_mode="HTML")
     return QQ_OPTIONS
 
 async def queue_quiz_options(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -757,8 +805,33 @@ async def queue_quiz_options(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await update.message.reply_text("❌ I need exactly 4 different options (one per line, max 100 characters each). Send them again.")
         return QQ_OPTIONS
     context.user_data['qq']['options'] = opts
-    kb = [[InlineKeyboardButton(f"{chr(65+i)}) {o[:30]}", callback_data=f"qqans_{i}")] for i, o in enumerate(opts)]
-    await update.message.reply_text("<b>Step 3/4</b> — Which one is the right answer?", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+    kb = [[InlineKeyboardButton("✅ Fixed correct answer", callback_data="qqmode_fixed")],
+          [InlineKeyboardButton("🗳 Any answer (no right answer)", callback_data="qqmode_any")]]
+    await update.message.reply_text(
+        "<b>Step 3</b> — Should this question have a fixed correct answer?\n\n"
+        "✅ <b>Fixed</b> — you pick the right option, it works as a quiz.\n"
+        "🗳 <b>Any answer</b> — users can pick any option, nothing is right or wrong (just their opinion).",
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+    return QQ_MODE
+
+async def queue_quiz_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    qq = context.user_data.get('qq')
+    if not qq or 'options' not in qq:
+        await q.edit_message_text("⚠️ Something went wrong. Run /queuequiz again.")
+        return ConversationHandler.END
+    forward_kb = [[InlineKeyboardButton("✅ Yes, forward answers to me", callback_data="qqfwd_1")],
+                  [InlineKeyboardButton("❌ No", callback_data="qqfwd_0")]]
+    if q.data == "qqmode_any":
+        qq['correct'] = None
+        await q.edit_message_text(
+            "🗳 Any answer — no fixed right answer.\n\n"
+            "<b>Step 4</b> — Forward every user's answer (question, answer, user name and ID) to you?\n<i>Only for this queued question.</i>",
+            parse_mode="HTML", reply_markup=InlineKeyboardMarkup(forward_kb))
+        return QQ_FORWARD
+    kb = [[InlineKeyboardButton(f"{chr(65+i)}) {o[:30]}", callback_data=f"qqans_{i}")] for i, o in enumerate(qq['options'])]
+    await q.edit_message_text("<b>Step 4</b> — Which one is the right answer?", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
     return QQ_ANSWER
 
 async def queue_quiz_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -773,7 +846,7 @@ async def queue_quiz_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
           [InlineKeyboardButton("❌ No", callback_data="qqfwd_0")]]
     await q.edit_message_text(
         f"✅ Right answer: {chr(65 + qq['correct'])}) {qq['options'][qq['correct']]}\n\n"
-        "<b>Step 4/4</b> — Forward every user's answer (question, answer, user name and ID) to you?\n<i>Only for this queued quiz.</i>",
+        "<b>Step 5</b> — Forward every user's answer (question, answer, user name and ID) to you?\n<i>Only for this queued quiz.</i>",
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
     return QQ_FORWARD
 
@@ -785,9 +858,10 @@ async def queue_quiz_forward(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await q.edit_message_text("⚠️ Something went wrong. Run /queuequiz again.")
         return ConversationHandler.END
     forward = q.data == "qqfwd_1"
+    any_answer = qq['correct'] is None
     qid = uuid.uuid4().hex[:8]
     try:
-        rid = await pg_create("queue_quizzes", {"qid": qid, "question": qq['question'], "options": json.dumps(qq['options']), "correct_index": qq['correct'],
+        rid = await pg_create("queue_quizzes", {"qid": qid, "question": qq['question'], "options": json.dumps(qq['options']), "correct_index": -1 if any_answer else qq['correct'], "any_answer": any_answer,
                                                 "forward": forward, "status": "pending", "sent_to": "[]", "created_at": int(time.time()), "admin_id": str(q.from_user.id)})
     except Exception as e:
         logger.error(f"Queue quiz save failed: {e}")
@@ -798,7 +872,7 @@ async def queue_quiz_forward(update: Update, context: ContextTypes.DEFAULT_TYPE)
     groups = await get_active_groups()
     await q.edit_message_text(
         f"✅ <b>Quiz queued!</b>\n\n❓ {html.escape(qq['question'])}\n"
-        f"✅ Answer: {chr(65 + qq['correct'])}) {html.escape(qq['options'][qq['correct']])}\n"
+        + ("🗳 Any answer (no fixed right answer)\n" if any_answer else f"✅ Answer: {chr(65 + qq['correct'])}) {html.escape(qq['options'][qq['correct']])}\n") +
         f"📨 Forward answers to you: {'Yes' if forward else 'No'}\n\n"
         f"It will be sent once to each of the {len(groups)} active groups at that group's next quiz time.\n"
         "Use /cancelqueue to cancel.", parse_mode="HTML")
@@ -922,7 +996,7 @@ async def allow_secretary_receive(update: Update, context: ContextTypes.DEFAULT_
         return ConversationHandler.END
     note = ""
     try:
-        await context.bot.send_message(uid, "✅ <b>You now have Secretary access!</b>\n\nConnect me in Telegram: Settings → Business → Chatbots, then add this bot.\n\n" + SECRETARY_HELP, parse_mode="HTML")
+        await context.bot.send_message(uid, "✅ <b>You now have Secretary access!</b>\n\n" + CONNECT_LINE + "\n\n" + SECRETARY_HELP, parse_mode="HTML")
     except Exception:
         note = "\n⚠️ I couldn't message them — they need to /start the bot first."
     await update.message.reply_text(f"✅ <code>{uid}</code> added to the secretary list.{note}", parse_mode="HTML")
@@ -989,11 +1063,10 @@ async def secretary_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         pre = "➖ Not set"
     await update.message.reply_text(
-        "🗂 <b>Your Secretary</b>\n\n"
-        "To connect: Telegram → Settings → Business → Chatbots → add this bot.\n"
+        "🗂 <b>Your Secretary</b>\n\n" + CONNECT_LINE + "\n\n" + (
         "I learn your writing style from the messages you send in connected chats.\n\n"
         f"📝 Pre-answer: {pre}\n"
-        f"🧠 Learned messages: {len(p['samples'])}\n\n" + SECRETARY_HELP, parse_mode="HTML")
+        f"🧠 Learned messages: {len(p['samples'])}\n\n") + SECRETARY_HELP, parse_mode="HTML")
 
 async def preanswer_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != "private": return ConversationHandler.END
@@ -1202,11 +1275,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_text(f"⚠️ Admin ID is not set in Render.\nYour ID is: `{update.effective_user.id}`", parse_mode="Markdown")
                 
             kb = [[InlineKeyboardButton("Add me to a group", url=f"https://t.me/{context.bot.username}?startgroup=true")], [InlineKeyboardButton("My Global Stats", callback_data="my_stats")]]
-            await update.message.reply_text("Hey! I'm Albert. I send short quizzes in groups.\n\nClick below to add me or check your stats.", reply_markup=InlineKeyboardMarkup(kb))
-
-            # Secretary members also see their secretary commands
+            welcome = "Hey! I'm Albert. I send short quizzes in groups.\n\nClick below to add me or check your stats."
+            # Secretary members: their commands go in the same message, right under that line
             if await is_secretary_allowed(update.effective_user.id):
-                await update.message.reply_text("✅ You have Secretary access.\n\nConnect me: Settings → Business → Chatbots.\n\n" + SECRETARY_HELP, parse_mode="HTML")
+                welcome += "\n\n✅ You have Secretary access.\n" + CONNECT_LINE + "\n\n" + SECRETARY_HELP
+            await update.message.reply_text(welcome, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
     else:
         # --- FIX: FORCE SAVE GROUP WHEN /start IS USED IN GROUP ---
         cid, title = update.effective_chat.id, update.effective_chat.title or "Group"
@@ -1216,16 +1289,40 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cleanup_command(context.bot, update, msg, 30)
         schedule_group(cid, title)
 
+async def get_group_user_stats(user_id, chat_id):
+    """Stats of one user inside ONE group only (None if no answers there yet)."""
+    scores = await pg_fetch_all("user_scores")
+    rows = []
+    for sc in scores:
+        d = sc if 'user_id' in sc else sc.get("data", {})
+        if str(d.get("chat_id")) == str(chat_id): rows.append(d)
+    mine = next((d for d in rows if str(d.get("user_id")) == str(user_id)), None)
+    if not mine or mine.get("total_attempts", 0) <= 0: return None
+    correct = mine.get("correct_answers", 0)
+    return {"correct": correct, "wrong": mine.get("wrong_answers", 0), "total": mine.get("total_attempts", 0),
+            "rank": 1 + sum(1 for d in rows if d.get("correct_answers", 0) > correct)}
+
 async def mystats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
-    stats = await get_global_stats(user.id)
-    if stats and int(stats['total']) > 0:
-        acc = round(stats['correct'] * 100.0 / stats['total'], 1)
-        rank = await get_global_rank(user.id)
-        text = f"🎯 Your Global Stats\n\n👤 Name: {user.first_name}\n✅ Correct: {stats['correct']}\n❌ Wrong: {stats['wrong']}\n🎮 Attempts: {stats['total']}\n📊 Accuracy: {acc}%\n🏆 Global Rank: {format_rank(rank)}"
-    else:
-        text = f"🎯 Your Global Stats\n\n👤 Name: {user.first_name}\nNo quizzes answered yet. Join a group and answer a quiz! 🚀"
     in_group = update.effective_chat.type != "private"
+    if in_group:
+        # In a group: only this group's data
+        title = update.effective_chat.title or "this group"
+        st = await get_group_user_stats(user.id, update.effective_chat.id)
+        if st:
+            acc = round(st['correct'] * 100.0 / st['total'], 1)
+            text = f"🎯 Your Stats in {title}\n\n👤 Name: {user.first_name}\n✅ Correct: {st['correct']}\n❌ Wrong: {st['wrong']}\n🎮 Attempts: {st['total']}\n📊 Accuracy: {acc}%\n🏆 Group Rank: {format_rank(st['rank'])}"
+        else:
+            text = f"🎯 Your Stats in {title}\n\n👤 Name: {user.first_name}\nNo quizzes answered in this group yet. Answer a quiz! 🚀"
+    else:
+        # In private chat: global stats, all groups together
+        stats = await get_global_stats(user.id)
+        if stats and int(stats['total']) > 0:
+            acc = round(stats['correct'] * 100.0 / stats['total'], 1)
+            rank = await get_global_rank(user.id)
+            text = f"🎯 Your Global Stats\n\n👤 Name: {user.first_name}\n✅ Correct: {stats['correct']}\n❌ Wrong: {stats['wrong']}\n🎮 Attempts: {stats['total']}\n📊 Accuracy: {acc}%\n🏆 Global Rank: {format_rank(rank)}"
+        else:
+            text = f"🎯 Your Global Stats\n\n👤 Name: {user.first_name}\nNo quizzes answered yet. Join a group and answer a quiz! 🚀"
     msg = await update.message.reply_text(text, reply_markup=stats_markup(context.bot.username) if in_group else None)
     cleanup_command(context.bot, update, msg, 30)
 
@@ -1244,12 +1341,12 @@ async def leaderboard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cid = update.effective_chat.id
     group_rank = await get_group_global_rank(cid)
     lines = [f"Leaderboard - {update.effective_chat.title or 'This group'}"]
-    if group_rank: lines.append(f"Group global rank: #{group_rank}")
+    if group_rank: lines.append(f"Group global rank: {format_rank(group_rank)}")
     lines.append("")
     members = await get_top_members(cid, 5)
     if members:
         lines.append("Top Members")
-        for i, m in enumerate(members, 1): lines.append(f"#{i} {m['first_name'] or 'Anonymous'}")
+        for i, m in enumerate(members, 1): lines.append(f"{format_rank(i)} {m['first_name'] or 'Anonymous'} — ✅ {m['correct_answers']} · 📊 {m['acc']}%")
     else: lines.append("No answers yet. Answer a quiz to appear here!")
     msg = await update.effective_message.reply_text("\n".join(lines), reply_markup=stats_markup(context.bot.username))
     cleanup_command(context.bot, update, msg, 60)
@@ -1270,7 +1367,7 @@ async def group_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
             cid, title = update.effective_chat.id, update.effective_chat.title or "Group"
             await add_group(cid, title)
             msg = await update.message.reply_text("I'm Albert! I'll send short quizzes every 30 minutes.\nUse /stats and /leaderboard.", reply_markup=stats_markup(context.bot.username))
-            asyncio.create_task(delete_later(context.bot, cid, msg.message_id, 30))
+            spawn(_safe(delete_later(context.bot, cid, msg.message_id, 30)))
             schedule_group(cid, title)
             break
 
@@ -1333,6 +1430,7 @@ async def main():
         states={
             QQ_QUESTION: [MessageHandler(filters.TEXT & ~filters.COMMAND, queue_quiz_question)],
             QQ_OPTIONS: [MessageHandler(filters.TEXT & ~filters.COMMAND, queue_quiz_options)],
+            QQ_MODE: [CallbackQueryHandler(queue_quiz_mode, pattern=r"^qqmode_(fixed|any)$")],
             QQ_ANSWER: [CallbackQueryHandler(queue_quiz_answer, pattern=r"^qqans_[0-3]$")],
             QQ_FORWARD: [CallbackQueryHandler(queue_quiz_forward, pattern=r"^qqfwd_[01]$")],
         },

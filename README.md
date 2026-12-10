@@ -1,3 +1,7 @@
+<div align="center">
+
+<img src="albert_icon.png" width="120" alt="Albert icon"/>
+
 # 💡 Albert Quiz Bot
 
 **A fun Telegram bot that drops a fresh quiz in your group every 30 minutes** 🎯
@@ -36,7 +40,8 @@
 |---|---|
 | `/members` | Total users + newest first, with global rank (10 per page) |
 | `/groups` | Total groups ranked by score, tap a name to open it |
-| `/broadcast` · `/broadcast_groups` | Message all users / all groups |
+| `/broadcast` | Message all users |
+| `/broadcast_groups` | Message groups — choose **all**, **one** (username/ID) or **chosen** (a list), then send your message |
 | `/queuequiz` | Queue your own question for every group — fixed answer or any answer, optional answer forwarding |
 | `/cancelqueue` | Cancel queued quizzes |
 | `/allowsecretary` · `/secretarylist` | Give / view / remove secretary access |
@@ -95,6 +100,7 @@ python bot.py
 
 - 🛡️ Give the bot **Delete messages** admin rights in groups so auto-clean works fully
 - 🔁 Quiz polls stay open for 30 minutes, then the next one replaces them
+- 🩺 A background check every 10 minutes restarts any stopped quiz timer and re-activates groups the bot is still in
 - 📅 Quizzes can be re-used from history only for groups that haven't had them in the last week
 
 <div align="center">

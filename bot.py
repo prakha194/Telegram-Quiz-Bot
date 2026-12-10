@@ -14,7 +14,7 @@ from collections import deque
 from datetime import datetime
 from flask import Flask, request, jsonify
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, Poll
-from telegram.error import BadRequest
+from telegram.error import BadRequest, ChatMigrated, RetryAfter
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -23,6 +23,7 @@ from telegram.ext import (
     PollAnswerHandler,
     ConversationHandler,
     TypeHandler,
+    ChatMemberHandler,
     filters,
     ContextTypes
 )
@@ -59,6 +60,8 @@ QQ_OPTIONS = 6
 QQ_ANSWER = 7
 QQ_FORWARD = 8
 QQ_MODE = 9
+BC_MODE = 10
+BC_TARGETS = 11
 
 # --- Settings ---
 PAGE_SIZE = 10               # rows per page in /members and /groups
@@ -83,6 +86,7 @@ recent_quizzes = {}             # (chat_id, normalized question) -> (timestamp, 
 quiz_library = {}               # normalized question -> full quiz, re-usable from history
 group_link_cache = {}           # chat_id -> t.me link (so /groups does not call Telegram every time)
 queue_lock = None               # asyncio.Lock, created in main()
+group_lock = None               # asyncio.Lock, stops duplicate group records, created in main()
 
 CONNECT_LINE = "Connect me: Settings → Account → Business / Automation, then add @Albert_QuizerBot."
 
@@ -132,13 +136,14 @@ async def log_user(user_id, username, first_name):
         await pg_create("users", {"user_id": user_id, "username": username or "", "first_name": first_name or "", "join_date": datetime.now().isoformat()})
 
 async def add_group(chat_id, chat_title):
-    groups = await pg_fetch_all("groups")
-    existing = next((g for g in groups if str(g.get("chat_id", g.get("data", {}).get("chat_id"))) == str(chat_id)), None)
-    if existing: 
-        await pg_update("groups", existing.get("id"), {"chat_id": chat_id, "chat_title": chat_title, "is_active": True})
-    else: 
-        await pg_create("groups", {"chat_id": chat_id, "chat_title": chat_title, "is_active": True, "last_quiz_at": 0})
-        logger.info(f"✅ Group {chat_title} ({chat_id}) successfully saved to database.")
+    async with group_lock:
+        groups = await pg_fetch_all("groups")
+        existing = next((g for g in groups if str(g.get("chat_id", g.get("data", {}).get("chat_id"))) == str(chat_id)), None)
+        if existing:
+            await pg_update("groups", existing.get("id"), {"chat_id": chat_id, "chat_title": chat_title, "is_active": True})
+        else:
+            await pg_create("groups", {"chat_id": chat_id, "chat_title": chat_title, "is_active": True, "last_quiz_at": 0})
+            logger.info(f"✅ Group {chat_title} ({chat_id}) successfully saved to database.")
 
 async def remove_group(chat_id):
     groups = await pg_fetch_all("groups")
@@ -384,6 +389,10 @@ def cleanup_command(bot, update, reply_msg, delay=30):
 
 def format_rank(rank): return {1: "🥇", 2: "🥈", 3: "🥉"}.get(rank, f"#{rank}")
 
+def rank_badge(rank):
+    """#1 🥇 / #2 🥈 / #3 🥉, then just #4, #5 ..."""
+    return f"#{rank} {format_rank(rank)}" if rank in (1, 2, 3) else f"#{rank}"
+
 def is_admin(user_id):
     return bool(ADMIN_ID) and str(user_id).strip() == ADMIN_ID
 
@@ -530,6 +539,10 @@ async def quiz_loop(chat_id, chat_title):
                 if new_msg: upd["last_msg_id"] = new_msg
                 await pg_update("groups", group_record_id, upd)
                 
+        except ChatMigrated as e:
+            await migrate_group(chat_id, e.new_chat_id, chat_title)
+            group_tasks.pop(chat_id, None)
+            return
         except Exception as e:
             logger.error(f"Error in quiz loop for {chat_id}: {e}")
             
@@ -546,6 +559,48 @@ def unschedule_group(chat_id):
     if chat_id in group_tasks:
         group_tasks[chat_id].cancel()
         del group_tasks[chat_id]
+
+async def migrate_group(old_id, new_id, title):
+    """A basic group became a supergroup: its chat ID changed. Move over to the new ID."""
+    await remove_group(old_id)
+    await add_group(new_id, title)
+    schedule_group(new_id, title)
+    logger.info(f"Group migrated {old_id} -> {new_id}")
+
+def _bot_is_member(member):
+    return member.status in ("creator", "administrator", "member") or (member.status == "restricted" and getattr(member, "is_member", False))
+
+async def reactivate_inactive_groups():
+    """Groups wrongly marked inactive (bot is still inside) are switched back on and their quiz timer restarted."""
+    groups = await pg_fetch_all("groups")
+    for g in groups:
+        d = g if 'chat_id' in g else g.get("data", {})
+        cid = d.get("chat_id")
+        if d.get("is_active") is True or not cid or str(cid) in ("0", "None"): continue
+        try:
+            member = await application.bot.get_chat_member(int(cid), application.bot.id)
+        except Exception:
+            continue   # bot really is gone (or chat deleted) -> stays inactive
+        if _bot_is_member(member):
+            await pg_update("groups", g.get("id"), {"is_active": True})
+            schedule_group(int(cid), d.get("chat_title") or "Group")
+            logger.info(f"Re-activated group {cid}")
+
+async def group_watchdog():
+    """Every 10 min: repair wrongly-inactive groups and restart any quiz timer that stopped."""
+    await asyncio.sleep(60)
+    while True:
+        try:
+            await reactivate_inactive_groups()
+            for g in await get_active_groups():
+                if g and g.get('chat_id'):
+                    t = group_tasks.get(g['chat_id'])
+                    if not t or t.done():
+                        schedule_group(g['chat_id'], g.get('chat_title') or "Group")
+                        logger.info(f"Watchdog restarted quiz timer for {g['chat_id']}")
+        except Exception as e:
+            logger.error(f"Watchdog error: {e}")
+        await asyncio.sleep(600)
 
 # -------------------- Poll Answer --------------------
 async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -593,13 +648,88 @@ async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE)
 async def broadcast_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_user.id).strip() != ADMIN_ID: return ConversationHandler.END
     context.user_data['broadcast_target'] = 'users'
+    context.user_data.pop('broadcast_chat_ids', None)
     await update.message.reply_text("📢 **Broadcast to Users**\n\nPlease send or forward the message you want to broadcast.\n\n*(Tip: If you type a message, it sends exactly as is. If you forward a message, it will ask you about adding a signature).*", parse_mode="Markdown")
     return BROADCAST_MSG
+
+BC_PROMPT = ("📢 Please send or forward the message you want to broadcast.\n\n"
+             "(Tip: If you type a message, it sends exactly as is. If you forward a message, it will ask you about adding a signature.)")
 
 async def broadcast_groups_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_user.id).strip() != ADMIN_ID: return ConversationHandler.END
     context.user_data['broadcast_target'] = 'groups'
-    await update.message.reply_text("📢 **Broadcast to Groups**\n\nPlease send or forward the message you want to broadcast.\n\n*(Tip: If you type a message, it sends exactly as is. If you forward a message, it will ask you about adding a signature).*", parse_mode="Markdown")
+    context.user_data.pop('broadcast_chat_ids', None)
+    kb = [[InlineKeyboardButton("🌐 All groups", callback_data="bcmode_all")],
+          [InlineKeyboardButton("🎯 One group", callback_data="bcmode_one")],
+          [InlineKeyboardButton("📋 Chosen groups", callback_data="bcmode_many")]]
+    await update.message.reply_text("📢 Broadcast to Groups\n\nWho should receive it?", reply_markup=InlineKeyboardMarkup(kb))
+    return BC_MODE
+
+async def broadcast_mode_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if not is_admin(q.from_user.id): return ConversationHandler.END
+    mode = q.data.split("_")[1]
+    context.user_data['broadcast_mode'] = mode
+    if mode == "all":
+        context.user_data['broadcast_chat_ids'] = None
+        await q.edit_message_text("🌐 All groups selected.\n\n" + BC_PROMPT)
+        return BROADCAST_MSG
+    if mode == "one":
+        await q.edit_message_text("🎯 Send the group's username (like @mygroup) or its ID.\n\n/cancel to abort")
+    else:
+        await q.edit_message_text("📋 Send ALL the groups' usernames or IDs — one per line, or separated by spaces or commas.\n\n/cancel to abort")
+    return BC_TARGETS
+
+async def resolve_group(token, bot, groups_db):
+    """Turn a username / t.me link / numeric ID into (chat_id, title). Returns (None, None) if not found."""
+    tok = re.sub(r"^(?:https?://)?t\.me/", "@", token.strip())
+    known = {}
+    for g in groups_db:
+        d = g if 'chat_id' in g else g.get("data", {})
+        known[str(d.get("chat_id"))] = d.get("chat_title") or "Untitled"
+    if re.fullmatch(r"-?\d+", tok):
+        n = int(tok)
+        candidates = [n] if n < 0 else [-n, int(f"-100{n}"), n]
+        for c in candidates:
+            if str(c) in known: return c, known[str(c)]
+        for c in candidates:
+            try:
+                chat = await bot.get_chat(c)
+                return chat.id, chat.title or "Group"
+            except Exception:
+                continue
+        return None, None
+    if not tok.startswith("@"): tok = "@" + tok
+    try:
+        chat = await bot.get_chat(tok)
+        if chat.type in ("group", "supergroup"): return chat.id, chat.title or tok
+    except Exception:
+        pass
+    return None, None
+
+async def broadcast_receive_targets(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    tokens = list(dict.fromkeys(t for t in re.split(r"[\s,;]+", update.message.text or "") if t))
+    mode = context.user_data.get('broadcast_mode')
+    if not tokens:
+        await update.message.reply_text("❌ Send at least one group username or ID (or /cancel).")
+        return BC_TARGETS
+    if mode == "one" and len(tokens) > 1:
+        await update.message.reply_text("❌ You chose ONE group — please send just one username or ID (or /cancel).")
+        return BC_TARGETS
+    groups_db = await pg_fetch_all("groups")
+    found, missing = [], []
+    for tok in tokens:
+        cid, title = await resolve_group(tok, context.bot, groups_db)
+        if cid is None: missing.append(tok)
+        elif cid not in [c for c, _ in found]: found.append((cid, title))
+    if not found:
+        await update.message.reply_text("❌ I couldn't find any of those groups (is the bot inside them?). Send them again or /cancel.")
+        return BC_TARGETS
+    context.user_data['broadcast_chat_ids'] = [c for c, _ in found]
+    text = f"✅ Selected {len(found)} group(s):\n" + "\n".join(f"• {t} ({c})" for c, t in found)
+    if missing: text += "\n\n⚠️ Not found: " + ", ".join(missing)
+    await update.message.reply_text(text + "\n\n" + BC_PROMPT)
     return BROADCAST_MSG
 
 async def receive_broadcast_msg(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -628,38 +758,75 @@ async def handle_broadcast_signature(update: Update, context: ContextTypes.DEFAU
     await execute_broadcast(msg, context, has_sig=has_sig)
     return ConversationHandler.END
 
+def is_gone_error(err):
+    e = (err or "").lower()
+    return any(k in e for k in ("kicked", "not a member", "chat not found", "group chat was deleted", "bot was blocked"))
+
+async def send_broadcast_to(bot, target, msg, has_sig, title="Group"):
+    """Copies the message to one chat. Handles flood limits and group->supergroup upgrades. Returns (ok, error)."""
+    for attempt in range(3):
+        try:
+            if has_sig:
+                await bot.send_message(chat_id=target, text="📢 <b>Admin Broadcast:</b>", parse_mode="HTML")
+            await bot.copy_message(chat_id=target, from_chat_id=msg.chat_id, message_id=msg.message_id)
+            return True, ""
+        except RetryAfter as e:
+            ra = e.retry_after
+            ra = ra.total_seconds() if hasattr(ra, "total_seconds") else float(ra)
+            await asyncio.sleep(ra + 1)
+        except ChatMigrated as e:
+            await migrate_group(target, e.new_chat_id, title)
+            target = e.new_chat_id
+        except Exception as e:
+            return False, str(e)
+    return False, "Rate limited, try again later"
+
 async def execute_broadcast(msg, context, has_sig):
     target_type = context.user_data.get('broadcast_target', 'users')
+    chosen = context.user_data.get('broadcast_chat_ids')
     msg_sent = await context.bot.send_message(chat_id=msg.chat_id, text="⏳ Broadcasting...")
-    
-    targets = []
+
+    titles = {}
     if target_type == 'users':
         users = await pg_fetch_all("users")
         targets = [u.get("user_id", u.get("data", {}).get("user_id")) for u in users if u.get("user_id", u.get("data", {}).get("user_id")) != 0]
     else:
-        groups = await pg_fetch_all("groups")
-        targets = [g.get("chat_id", g.get("data", {}).get("chat_id")) for g in groups if g.get("chat_id", g.get("data", {}).get("chat_id")) != 0 and g.get("is_active", g.get("data", {}).get("is_active"))]
+        for g in await pg_fetch_all("groups"):
+            d = g if 'chat_id' in g else g.get("data", {})
+            titles[str(d.get("chat_id"))] = d.get("chat_title") or "Untitled"
+        if chosen:
+            targets = list(chosen)                 # one / chosen groups
+        else:
+            await reactivate_inactive_groups()     # make sure groups wrongly marked inactive are included
+            targets = [g.get("chat_id") for g in await get_active_groups() if g]
+    targets = list(dict.fromkeys(t for t in targets if t))
 
-    sent = 0
+    sent, failed = 0, []
     for target in targets:
-        if not target: continue
-        try:
-            if has_sig:
-                await context.bot.send_message(chat_id=target, text="📢 <b>Admin Broadcast:</b>", parse_mode="HTML")
-            
-            await context.bot.copy_message(chat_id=target, from_chat_id=msg.chat_id, message_id=msg.message_id)
+        ok, err = await send_broadcast_to(context.bot, target, msg, has_sig, titles.get(str(target), "Group"))
+        if ok:
             sent += 1
-            await asyncio.sleep(0.05)
-        except Exception:
-            pass
-            
-    await msg_sent.edit_text(f"✅ Broadcast sent to {sent} {target_type}.")
-    context.user_data.pop('broadcast_target', None)
-    context.user_data.pop('broadcast_msg', None)
+        else:
+            failed.append((target, err))
+            if target_type == 'groups' and is_gone_error(err):   # bot really was removed from that group
+                await remove_group(target)
+                unschedule_group(target)
+        await asyncio.sleep(0.1)
+
+    report = f"✅ Broadcast sent to {sent}/{len(targets)} {target_type}."
+    if failed:
+        report += f"\n\n❌ Failed ({len(failed)}):"
+        for target, err in failed[:15]:
+            name = titles.get(str(target)) if target_type == 'groups' else None
+            report += f"\n• {name + ' ' if name else ''}({target}) — {err[:70]}"
+        if len(failed) > 15: report += f"\n…and {len(failed) - 15} more"
+    await msg_sent.edit_text(report)
+    for k in ('broadcast_target', 'broadcast_msg', 'broadcast_chat_ids', 'broadcast_mode'):
+        context.user_data.pop(k, None)
 
 async def cancel_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data.pop('broadcast_target', None)
-    context.user_data.pop('broadcast_msg', None)
+    for k in ('broadcast_target', 'broadcast_msg', 'broadcast_chat_ids', 'broadcast_mode'):
+        context.user_data.pop(k, None)
     await update.message.reply_text("❌ Broadcast cancelled.")
     return ConversationHandler.END
 
@@ -754,6 +921,7 @@ async def members_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def groups_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_user.id).strip() != ADMIN_ID: return
+    await reactivate_inactive_groups()
     groups = await pg_fetch_all("groups")
     if not groups: return await update.message.reply_text("No groups in database yet.")
     text, kb = await build_groups_page(0)
@@ -1259,7 +1427,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "/members - List all users\n"
                 "/groups - List all groups\n"
                 "/broadcast - Message all users\n"
-                "/broadcast_groups - Message all groups\n"
+                "/broadcast_groups - Message groups (all / one / chosen)\n"
                 "/queuequiz - Queue your own quiz for every group\n"
                 "/cancelqueue - Cancel queued quizzes\n"
                 "/allowsecretary - Give someone secretary access\n"
@@ -1341,12 +1509,12 @@ async def leaderboard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cid = update.effective_chat.id
     group_rank = await get_group_global_rank(cid)
     lines = [f"Leaderboard - {update.effective_chat.title or 'This group'}"]
-    if group_rank: lines.append(f"Group global rank: {format_rank(group_rank)}")
+    if group_rank: lines.append(f"Group global rank: {rank_badge(group_rank)}")
     lines.append("")
     members = await get_top_members(cid, 5)
     if members:
         lines.append("Top Members")
-        for i, m in enumerate(members, 1): lines.append(f"{format_rank(i)} {m['first_name'] or 'Anonymous'} — ✅ {m['correct_answers']} · 📊 {m['acc']}%")
+        for i, m in enumerate(members, 1): lines.append(f"{format_rank(i)} {m['first_name'] or 'Anonymous'}")
     else: lines.append("No answers yet. Answer a quiz to appear here!")
     msg = await update.effective_message.reply_text("\n".join(lines), reply_markup=stats_markup(context.bot.username))
     cleanup_command(context.bot, update, msg, 60)
@@ -1372,10 +1540,35 @@ async def group_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
             break
 
 async def group_leave(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    left = update.message.left_chat_member
+    if not left or left.id != context.bot.id: return   # someone else left - the group stays active
     cid = update.effective_chat.id
     await remove_group(cid)
     active_polls.pop(cid, None)
     unschedule_group(cid)
+
+async def my_chat_member_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Most reliable signal that the bot was added to / removed from a group."""
+    cm = update.my_chat_member
+    chat = cm.chat
+    if chat.type not in ("group", "supergroup"): return
+    status = cm.new_chat_member.status
+    if status in ("member", "administrator") or (status == "restricted" and getattr(cm.new_chat_member, "is_member", False)):
+        title = chat.title or "Group"
+        await add_group(chat.id, title)
+        schedule_group(chat.id, title)
+    elif status in ("left", "kicked"):
+        await remove_group(chat.id)
+        active_polls.pop(chat.id, None)
+        unschedule_group(chat.id)
+
+async def group_migrate(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    if not msg or not msg.migrate_to_chat_id: return
+    old_id, new_id = msg.chat.id, msg.migrate_to_chat_id
+    unschedule_group(old_id)
+    active_polls.pop(old_id, None)
+    await migrate_group(old_id, new_id, msg.chat.title or "Group")
 
 # -------------------- Flask Webhook --------------------
 @app.route("/webhook", methods=["POST"])
@@ -1390,10 +1583,11 @@ def index(): return "Bot running"
 
 # -------------------- Main --------------------
 async def main():
-    global application, main_loop, sec_lock, queue_lock
+    global application, main_loop, sec_lock, queue_lock, group_lock
     main_loop = asyncio.get_running_loop()
     sec_lock = asyncio.Lock()
     queue_lock = asyncio.Lock()
+    group_lock = asyncio.Lock()
     
     application = Application.builder().token(BOT_TOKEN).build()
     
@@ -1403,6 +1597,8 @@ async def main():
             CommandHandler("broadcast_groups", broadcast_groups_start)
         ],
         states={
+            BC_MODE: [CallbackQueryHandler(broadcast_mode_cb, pattern=r"^bcmode_(all|one|many)$")],
+            BC_TARGETS: [MessageHandler(filters.TEXT & ~filters.COMMAND, broadcast_receive_targets)],
             BROADCAST_MSG: [MessageHandler(filters.ALL & ~filters.COMMAND, receive_broadcast_msg)]
         },
         fallbacks=[CommandHandler("cancel", cancel_broadcast)]
@@ -1464,6 +1660,8 @@ async def main():
     application.add_handler(PollAnswerHandler(handle_poll_answer))
     application.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, group_add))
     application.add_handler(MessageHandler(filters.StatusUpdate.LEFT_CHAT_MEMBER, group_leave))
+    application.add_handler(MessageHandler(filters.StatusUpdate.MIGRATE, group_migrate))
+    application.add_handler(ChatMemberHandler(my_chat_member_update, ChatMemberHandler.MY_CHAT_MEMBER))
     # Secretary (Telegram Business) updates — separate handler group so it never clashes with the rest
     application.add_handler(TypeHandler(Update, business_updates), group=2)
     
@@ -1474,9 +1672,14 @@ async def main():
     await load_recent_quizzes()
 
     groups = await get_active_groups()
+    for _ in range(2):   # an empty list can be a temporary database hiccup - try again
+        if groups: break
+        await asyncio.sleep(3)
+        groups = await get_active_groups()
     for g in groups:
         if g and g.get('chat_id'):
             schedule_group(g['chat_id'], g.get('chat_title') or "Group")
+    spawn(_safe(group_watchdog()))
     
     render_url = os.getenv("RENDER_EXTERNAL_URL")
     if render_url:

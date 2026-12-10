@@ -84,7 +84,6 @@ bg_tasks = set()
 # --- Duplicate guard + queue quiz state ---
 recent_quizzes = {}             # (chat_id, normalized question) -> (timestamp, question)
 quiz_library = {}               # normalized question -> full quiz, re-usable from history
-group_link_cache = {}           # chat_id -> t.me link (so /groups does not call Telegram every time)
 queue_lock = None               # asyncio.Lock, created in main()
 group_lock = None               # asyncio.Lock, stops duplicate group records, created in main()
 
@@ -134,6 +133,12 @@ async def log_user(user_id, username, first_name):
     existing = next((u for u in users if str(u.get("user_id", u.get("data", {}).get("user_id"))) == str(user_id)), None)
     if not existing:
         await pg_create("users", {"user_id": user_id, "username": username or "", "first_name": first_name or "", "join_date": datetime.now().isoformat()})
+        return
+    d = existing if 'user_id' in existing else existing.get("data", {})
+    upd = {}
+    if (d.get("username") or "") != (username or ""): upd["username"] = username or ""
+    if (d.get("first_name") or "") != (first_name or ""): upd["first_name"] = first_name or ""
+    if upd: await pg_update("users", existing.get("id"), upd)
 
 async def add_group(chat_id, chat_title):
     async with group_lock:
@@ -676,34 +681,54 @@ async def broadcast_mode_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text("🌐 All groups selected.\n\n" + BC_PROMPT)
         return BROADCAST_MSG
     if mode == "one":
-        await q.edit_message_text("🎯 Send the group's username (like @mygroup) or its ID.\n\n/cancel to abort")
+        await q.edit_message_text("🎯 Send the group's ID, username or link — any of these work:\n-1001234567890\n@mygroup\nt.me/mygroup\nt.me/c/1234567890/10\n\n/cancel to abort")
     else:
-        await q.edit_message_text("📋 Send ALL the groups' usernames or IDs — one per line, or separated by spaces or commas.\n\n/cancel to abort")
+        await q.edit_message_text("📋 Send ALL the groups — IDs, usernames or links (you can mix them), one per line or separated by spaces/commas.\n\n/cancel to abort")
     return BC_TARGETS
 
+def normalize_group_token(token):
+    """Understands: -100123…, 123… (id) · t.me/c/123/45 (message/id link) · @name, name, t.me/name, https://t.me/name,
+    tg://resolve?domain=name (username) · t.me/+xxxx, t.me/joinchat/xxxx (invite link - can't be resolved by bots)."""
+    tok = token.strip().strip("()[]<>.,;\"'")
+    m = re.match(r"^(?:https?://)?(?:www\.)?(?:t|telegram)\.me/c/(\d+)", tok, re.I)
+    if m: return ("id", int(f"-100{m.group(1)}"))
+    if re.match(r"^(?:https?://)?(?:www\.)?(?:t|telegram)\.me/(?:\+|joinchat/)", tok, re.I): return ("invite", tok)
+    m = re.match(r"^(?:https?://)?(?:www\.)?(?:t|telegram)\.me/([A-Za-z][A-Za-z0-9_]{3,})", tok, re.I)
+    if m: return ("username", "@" + m.group(1))
+    m = re.match(r"^tg://resolve\?domain=([A-Za-z][A-Za-z0-9_]{3,})", tok, re.I)
+    if m: return ("username", "@" + m.group(1))
+    if re.fullmatch(r"-?\d+", tok): return ("id", int(tok))
+    m = re.fullmatch(r"@?([A-Za-z][A-Za-z0-9_]{3,})", tok)
+    if m: return ("username", "@" + m.group(1))
+    return None
+
 async def resolve_group(token, bot, groups_db):
-    """Turn a username / t.me link / numeric ID into (chat_id, title). Returns (None, None) if not found."""
-    tok = re.sub(r"^(?:https?://)?t\.me/", "@", token.strip())
-    known = {}
+    """Turn an ID / username / link into (chat_id, title). Returns (None, None) if not found."""
+    kind = normalize_group_token(token)
+    if not kind or kind[0] == "invite": return None, None
+    known, by_username = {}, {}
     for g in groups_db:
         d = g if 'chat_id' in g else g.get("data", {})
         known[str(d.get("chat_id"))] = d.get("chat_title") or "Untitled"
-    if re.fullmatch(r"-?\d+", tok):
-        n = int(tok)
+        if d.get("chat_username"): by_username[str(d["chat_username"]).lower()] = (d.get("chat_id"), d.get("chat_title") or "Untitled")
+    if kind[0] == "id":
+        n = kind[1]
         candidates = [n] if n < 0 else [-n, int(f"-100{n}"), n]
         for c in candidates:
             if str(c) in known: return c, known[str(c)]
         for c in candidates:
             try:
                 chat = await bot.get_chat(c)
-                return chat.id, chat.title or "Group"
+                if chat.type in ("group", "supergroup"): return chat.id, chat.title or "Group"
             except Exception:
                 continue
         return None, None
-    if not tok.startswith("@"): tok = "@" + tok
+    uname = kind[1]
+    hit = by_username.get(uname.lstrip("@").lower())
+    if hit: return hit
     try:
-        chat = await bot.get_chat(tok)
-        if chat.type in ("group", "supergroup"): return chat.id, chat.title or tok
+        chat = await bot.get_chat(uname)
+        if chat.type in ("group", "supergroup"): return chat.id, chat.title or uname
     except Exception:
         pass
     return None, None
@@ -712,24 +737,29 @@ async def broadcast_receive_targets(update: Update, context: ContextTypes.DEFAUL
     tokens = list(dict.fromkeys(t for t in re.split(r"[\s,;]+", update.message.text or "") if t))
     mode = context.user_data.get('broadcast_mode')
     if not tokens:
-        await update.message.reply_text("❌ Send at least one group username or ID (or /cancel).")
+        await update.message.reply_text("❌ Send at least one group ID, username or link (or /cancel).")
         return BC_TARGETS
     if mode == "one" and len(tokens) > 1:
-        await update.message.reply_text("❌ You chose ONE group — please send just one username or ID (or /cancel).")
+        await update.message.reply_text("❌ You chose ONE group — please send just one ID, username or link (or /cancel).")
         return BC_TARGETS
     groups_db = await pg_fetch_all("groups")
-    found, missing = [], []
+    found, missing, invites = [], [], []
     for tok in tokens:
+        kind = normalize_group_token(tok)
+        if kind is None: missing.append(tok); continue
+        if kind[0] == "invite": invites.append(tok); continue
         cid, title = await resolve_group(tok, context.bot, groups_db)
         if cid is None: missing.append(tok)
         elif cid not in [c for c, _ in found]: found.append((cid, title))
+    notes = ""
+    if missing: notes += "\n\n⚠️ Not found: " + ", ".join(missing)
+    if invites: notes += "\n\nℹ️ Invite links (t.me/+…) can't be read by bots. Send the group ID, its username, or a message link like t.me/c/123456789/10 instead:\n" + "\n".join(invites)
     if not found:
-        await update.message.reply_text("❌ I couldn't find any of those groups (is the bot inside them?). Send them again or /cancel.")
+        await update.message.reply_text("❌ I couldn't use any of those (is the bot inside the group?). Send them again or /cancel." + notes)
         return BC_TARGETS
     context.user_data['broadcast_chat_ids'] = [c for c, _ in found]
     text = f"✅ Selected {len(found)} group(s):\n" + "\n".join(f"• {t} ({c})" for c, t in found)
-    if missing: text += "\n\n⚠️ Not found: " + ", ".join(missing)
-    await update.message.reply_text(text + "\n\n" + BC_PROMPT)
+    await update.message.reply_text(text + notes + "\n\n" + BC_PROMPT)
     return BROADCAST_MSG
 
 async def receive_broadcast_msg(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -844,12 +874,47 @@ def nav_markup(prefix, page, pages):
     if page < pages - 1: btns.append(InlineKeyboardButton("Next ➡️", callback_data=f"{prefix}_{page+1}"))
     return InlineKeyboardMarkup([btns])
 
+async def refresh_user_info(d):
+    """Ask Telegram for the user's current name / username, save any change to the DB. Returns (first_name, username)."""
+    name, uname = d.get('first_name') or "", d.get('username') or ""
+    try:
+        chat = await application.bot.get_chat(int(d.get('user_id')))
+        new_name, new_uname = chat.first_name or name, chat.username or ""
+        upd = {}
+        if new_name != name: upd['first_name'] = new_name
+        if new_uname != uname: upd['username'] = new_uname
+        if upd and d.get('_rid'): await pg_update("users", d['_rid'], upd)
+        name, uname = new_name, new_uname
+    except Exception:
+        pass   # user blocked the bot / not reachable: keep what we have
+    return name, uname
+
+async def refresh_group_info(d):
+    """Ask Telegram for the group's current name / username, save any change to the DB. Returns (title, link)."""
+    cid = d.get('chat_id')
+    title, username = d.get('chat_title') or "Untitled", d.get('chat_username') or ""
+    try:
+        chat = await application.bot.get_chat(int(cid))
+        new_title, new_username = chat.title or title, chat.username or ""
+        upd = {}
+        if new_title != d.get('chat_title'): upd['chat_title'] = new_title
+        if new_username != username: upd['chat_username'] = new_username
+        if upd and d.get('_rid'): await pg_update("groups", d['_rid'], upd)
+        title, username = new_title, new_username
+    except Exception:
+        pass   # bot can't see the group right now: keep what we have
+    if username: link = f"https://t.me/{username}"                       # public group
+    elif str(cid).startswith("-100"): link = f"https://t.me/c/{str(cid)[4:]}/1"   # private group (opens for members)
+    else: link = None
+    return title, link
+
 async def build_members_page(page):
     users = await pg_fetch_all("users")
     rows = []
     for u in users:
-        d = u if 'user_id' in u else u.get('data', {})
+        d = dict(u if 'user_id' in u else u.get('data', {}))
         if str(d.get('user_id')) in ("0", "None"): continue
+        d["_rid"] = u.get("id")
         rows.append(d)
     rows.sort(key=lambda d: d.get("join_date") or "", reverse=True)  # newest first
     total = len(rows)
@@ -859,10 +924,12 @@ async def build_members_page(page):
 
     text = f"👥 <b>Total Users: {total}</b>\n<i>Newest first</i>\n\n"
     start = page * PAGE_SIZE
-    for i, d in enumerate(rows[start:start + PAGE_SIZE], start + 1):
+    page_rows = rows[start:start + PAGE_SIZE]
+    infos = await asyncio.gather(*[refresh_user_info(d) for d in page_rows])   # names/usernames refreshed here
+    for i, (d, (fname, uname_raw)) in enumerate(zip(page_rows, infos), start + 1):
         uid = str(d.get('user_id'))
-        name = html.escape(d.get('first_name') or "Unknown")
-        uname = f" (@{html.escape(d.get('username'))})" if d.get('username') else ""
+        name = html.escape(fname or "Unknown")
+        uname = f" (@{html.escape(uname_raw)})" if uname_raw else ""
         if uid in user_totals:
             mine = user_totals[uid]
             rank = sum(1 for v in user_totals.values() if v > mine) + 1
@@ -872,26 +939,13 @@ async def build_members_page(page):
         text += f"{i}. <b>{name}</b>{uname}\n    <code>{uid}</code>\n    {title}\n\n"
     return text, nav_markup("mem", page, pages)
 
-async def get_group_link(chat_id):
-    """Public group -> t.me/username. Private supergroup -> t.me/c/... (opens for members). Basic groups have no link."""
-    key = str(chat_id)
-    if key in group_link_cache: return group_link_cache[key]
-    url = None
-    try:
-        chat = await application.bot.get_chat(int(chat_id))
-        if getattr(chat, "username", None): url = f"https://t.me/{chat.username}"
-    except Exception:
-        pass
-    if not url and key.startswith("-100"): url = f"https://t.me/c/{key[4:]}/1"
-    group_link_cache[key] = url
-    return url
-
 async def build_groups_page(page):
     groups = await pg_fetch_all("groups")
     rows = []
     for g in groups:
-        d = g if 'chat_id' in g else g.get('data', {})
+        d = dict(g if 'chat_id' in g else g.get('data', {}))
         if str(d.get('chat_id')) in ("0", "None"): continue
+        d["_rid"] = g.get("id")
         rows.append(d)
     _, group_totals = await build_rank_data()
     rows.sort(key=lambda d: (-group_totals.get(str(d.get('chat_id')), 0), (d.get('chat_title') or "").lower()))
@@ -903,11 +957,11 @@ async def build_groups_page(page):
     text = f"📋 <b>Total Groups: {total}</b> (🟢 {active} active)\n<i>Ranked by global score</i>\n\n"
     start = page * PAGE_SIZE
     page_rows = rows[start:start + PAGE_SIZE]
-    links = await asyncio.gather(*[get_group_link(d.get('chat_id')) for d in page_rows])
-    for (rank, d), link in zip(enumerate(page_rows, start + 1), links):
+    infos = await asyncio.gather(*[refresh_group_info(d) for d in page_rows])   # names/usernames refreshed here
+    for (rank, d), (gtitle, link) in zip(enumerate(page_rows, start + 1), infos):
         cid = str(d.get('chat_id'))
-        title = html.escape(d.get('chat_title') or "Untitled")
-        if link: title = f'<a href="{link}">{title}</a>'
+        title = html.escape(gtitle or "Untitled")
+        if link: title = f'<a href="{link}">{title}</a>'   # tap the name to open the group
         status = "🟢 Active" if d.get('is_active') is True else "🔴 Inactive"
         text += f"{format_rank(rank)} <b>{title}</b>\n    <code>{cid}</code>\n    🌍 Global Rank: {format_rank(rank)} · ✅ {group_totals.get(cid, 0)} correct · {status}\n\n"
     return text, nav_markup("grp", page, pages)
@@ -1570,6 +1624,13 @@ async def group_migrate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     active_polls.pop(old_id, None)
     await migrate_group(old_id, new_id, msg.chat.title or "Group")
 
+async def group_title_changed(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    if not msg or not msg.new_chat_title: return
+    groups = await pg_fetch_all("groups")
+    existing = next((g for g in groups if str(g.get("chat_id", g.get("data", {}).get("chat_id"))) == str(msg.chat.id)), None)
+    if existing: await pg_update("groups", existing.get("id"), {"chat_title": msg.new_chat_title})
+
 # -------------------- Flask Webhook --------------------
 @app.route("/webhook", methods=["POST"])
 def webhook():
@@ -1661,6 +1722,7 @@ async def main():
     application.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, group_add))
     application.add_handler(MessageHandler(filters.StatusUpdate.LEFT_CHAT_MEMBER, group_leave))
     application.add_handler(MessageHandler(filters.StatusUpdate.MIGRATE, group_migrate))
+    application.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_TITLE, group_title_changed))
     application.add_handler(ChatMemberHandler(my_chat_member_update, ChatMemberHandler.MY_CHAT_MEMBER))
     # Secretary (Telegram Business) updates — separate handler group so it never clashes with the rest
     application.add_handler(TypeHandler(Update, business_updates), group=2)

@@ -327,7 +327,13 @@ async def load_recent_quizzes():
             quiz_library[n] = {'question': question, 'options': options, 'correct_letter': ans, 'correct_index': ord(ans) - 65}
 
 async def generate_unique_quiz(chat_id):
-    quiz = await generate_quiz()   # one normal API call; no history is sent
+    try:
+        quiz = await generate_quiz()   # one normal API call; no history is sent
+    except Exception as e:
+        logger.error(f"AI generation failed ({e}) - trying history instead")
+        old = pick_from_history(chat_id)
+        if old: return old
+        raise
     if not is_recent_duplicate(chat_id, quiz['question']): return quiz
     logger.info(f"Generated quiz already sent to {chat_id} this week - using history instead")
     add_to_library(quiz)           # still useful for other groups
@@ -494,26 +500,23 @@ async def forward_answer_to_admin(bot, chat_id, title, question, options, correc
 
 async def quiz_loop(chat_id, chat_title):
     next_quiz = None
+    failures = 0
     while True:
         try:
             groups = await pg_fetch_all("groups")
             group = next((g for g in groups if str(g.get("chat_id", g.get("data", {}).get("chat_id"))) == str(chat_id)), None)
             last_quiz_at, group_record_id = (0, None) if not group else (group.get("last_quiz_at", group.get("data", {}).get("last_quiz_at", 0)), group.get("id"))
             stored_msg_id = None if not group else group.get("last_msg_id", group.get("data", {}).get("last_msg_id"))
-            
+
             elapsed = int(time.time()) - last_quiz_at
             if elapsed < 1800 and last_quiz_at > 0:
-                wait_time = 1800 - elapsed
-                await asyncio.sleep(wait_time)
-            
-            # Delete the previous quiz: from memory, and from the DB copy (survives restarts)
+                await asyncio.sleep(1800 - elapsed)
+
+            # Remember the previous quiz message(s) - they are deleted only AFTER the new quiz was sent,
+            # so the group is never left without a quiz if sending fails
             prev_ids = []
             if chat_id in active_polls and 'msg_id' in active_polls[chat_id]: prev_ids.append(active_polls[chat_id]['msg_id'])
             if stored_msg_id and stored_msg_id not in prev_ids: prev_ids.append(stored_msg_id)
-            for mid in prev_ids:
-                try: await application.bot.delete_message(chat_id, mid)
-                except Exception as e: logger.info(f"Could not delete old quiz {mid} in {chat_id}: {e}")
-            active_polls.pop(chat_id, None)
 
             if next_quiz and is_recent_duplicate(chat_id, next_quiz['question']):
                 next_quiz = pick_from_history(chat_id)   # local only; None -> a fresh quiz is generated below
@@ -537,20 +540,36 @@ async def quiz_loop(chat_id, chat_title):
             else:
                 next_quiz = None
                 await send_quiz(chat_id, chat_title, application.bot)
-            
+
+            # The new quiz is out -> now delete the old one(s)
+            new_msg = active_polls.get(chat_id, {}).get('msg_id')
+            for mid in prev_ids:
+                if mid == new_msg: continue
+                try: await application.bot.delete_message(chat_id, mid)
+                except Exception as e: logger.info(f"Could not delete old quiz {mid} in {chat_id}: {e}")
+
             if group_record_id:
                 upd = {"last_quiz_at": int(time.time())}
-                new_msg = active_polls.get(chat_id, {}).get('msg_id')
                 if new_msg: upd["last_msg_id"] = new_msg
                 await pg_update("groups", group_record_id, upd)
-                
+            failures = 0
+
         except ChatMigrated as e:
             await migrate_group(chat_id, e.new_chat_id, chat_title)
             group_tasks.pop(chat_id, None)
             return
         except Exception as e:
             logger.error(f"Error in quiz loop for {chat_id}: {e}")
-            
+            if is_gone_error(str(e)):            # bot was removed from this group: stop its timer
+                await remove_group(chat_id)
+                group_tasks.pop(chat_id, None)
+                return
+            failures += 1
+            if failures <= 5:                    # try again in 2 minutes instead of leaving the group quiet for 30
+                await asyncio.sleep(120)
+                continue
+            failures = 0
+
         await asyncio.sleep(1800)
 
         try: next_quiz = await generate_unique_quiz(chat_id)
@@ -681,7 +700,7 @@ async def broadcast_mode_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text("🌐 All groups selected.\n\n" + BC_PROMPT)
         return BROADCAST_MSG
     if mode == "one":
-        await q.edit_message_text("🎯 Send the group's ID, username or link — any of these work:\n-1001234567890\n@mygroup\nt.me/mygroup\nt.me/c/1234567890/10\n\n/cancel to abort")
+        await q.edit_message_text("🎯 Send the group's ID, username or link — any of these work:\n-1001234567890\n@mygroup\nt.me/mygroup\nt.me/c/1234567890/10\ntg://chat?id=1234567890\n\n/cancel to abort")
     else:
         await q.edit_message_text("📋 Send ALL the groups — IDs, usernames or links (you can mix them), one per line or separated by spaces/commas.\n\n/cancel to abort")
     return BC_TARGETS
@@ -693,8 +712,11 @@ def normalize_group_token(token):
     m = re.match(r"^(?:https?://)?(?:www\.)?(?:t|telegram)\.me/c/(\d+)", tok, re.I)
     if m: return ("id", int(f"-100{m.group(1)}"))
     if re.match(r"^(?:https?://)?(?:www\.)?(?:t|telegram)\.me/(?:\+|joinchat/)", tok, re.I): return ("invite", tok)
-    m = re.match(r"^(?:https?://)?(?:www\.)?(?:t|telegram)\.me/([A-Za-z][A-Za-z0-9_]{3,})", tok, re.I)
+    m = re.match(r"^(?:https?://)?(?:www\.)?(?:t|telegram)\.me/(?:s/)?([A-Za-z][A-Za-z0-9_]{3,})", tok, re.I)
     if m: return ("username", "@" + m.group(1))
+    m = re.match(r"^tg://(?:chat\?id|openmessage\?chat_id)=(-?\d+)", tok, re.I)
+    if m: return ("id", int(m.group(1)))
+    if re.match(r"^tg://join\?invite=", tok, re.I): return ("invite", tok)
     m = re.match(r"^tg://resolve\?domain=([A-Za-z][A-Za-z0-9_]{3,})", tok, re.I)
     if m: return ("username", "@" + m.group(1))
     if re.fullmatch(r"-?\d+", tok): return ("id", int(tok))

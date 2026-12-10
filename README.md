@@ -1,6 +1,3 @@
-<div align="center">
-
-<img src="albert_icon.png" width="120" alt="Albert icon"/>
 
 # 💡 Albert Quiz Bot
 
